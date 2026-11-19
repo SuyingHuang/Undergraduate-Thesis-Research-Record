@@ -23,11 +23,14 @@ Current workflow:
   calibrate [ARGS...]  Run objective-scale calibration
   sweep ARGS...        Run an explicit foreground parameter sweep
   formal ACTION        Control the systemd formal run via trainctl
+  task-input-oracle ACTION
+                       Control the resumable task-input Oracle service
 
 Examples:
   scripts/ldactl calibrate --frames 200 --seeds 42,123,456,789,1024 --workers 5
   scripts/ldactl sweep --experiments Exp1_J --frames 64 --seeds 42 --workers 1
   scripts/ldactl formal status
+  scripts/ldactl task-input-oracle status
 
 Historical and specialist analysis scripts remain directly runnable. See
 docs/EXPERIMENT_GUIDE.md for their status and the formal-run gates.
@@ -81,6 +84,13 @@ case "$command" in
             exit 2
         fi
         exec scripts/trainctl "$1"
+        ;;
+    task-input-oracle)
+        if (( $# != 1 )); then
+            echo "Usage: scripts/ldactl task-input-oracle {install|start|status|logs|stop|restart}" >&2
+            exit 2
+        fi
+        exec scripts/task_input_oraclectl "$1"
         ;;
     *)
         echo "Unknown command: $command" >&2

@@ -44,12 +44,10 @@ def generate_candidates(dnn_output, delta_t, l_decisions):
     add_candidate(b_base)
 
     uncertainty = np.abs(dnn_output - 0.5)
-    sorted_indices = np.argsort(uncertainty)
-
-    valid_indices = [
-        idx for idx in sorted_indices
-        if uncertainty[idx] <= delta_t and l_decisions[idx] == 0
-    ]
+    valid_indices = np.flatnonzero(
+        (uncertainty <= delta_t) & (l_decisions == 0))
+    valid_indices = valid_indices[np.argsort(
+        uncertainty[valid_indices], kind='stable')]
 
     # 原始逐位候选：每次只翻转一个不确定位。
     for idx in valid_indices:

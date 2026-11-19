@@ -364,7 +364,7 @@ def _save_metrics_json(log_path, history, param_name, param_val,
 
     # 每 10 帧采样
     sample_step = 10
-    keys_to_sample = [
+    scalar_keys_to_sample = [
         'Cost', 'Q_total', 'Q_bs', 'Q_sat',
         'E_virt_bs', 'E_virt_sat', 'E_queue_bs_max',
         'Drift', 'Reward', 'uavr_energy',
@@ -376,18 +376,74 @@ def _save_metrics_json(log_path, history, param_name, param_val,
         'E_sat_total', 'E_sat_node_max', 'active_sat_count',
         'R_bs_max', 'R_bs_min', 'R_sat_max', 'R_sat_min',
         'f_bs_mean', 'f_leo_mean', 'lambda_bs',
+        # These expose whether the learned proposal wins the one-step G1
+        # comparison while producing a worse long-run trajectory.
+        'candidate_original_G1', 'candidate_COB_G1', 'candidate_MTD_G1',
+        'candidate_baseline_improvement', 'candidate_baseline_selected',
     ]
     sampled = {}
-    for key in keys_to_sample:
+    for key in scalar_keys_to_sample:
         if key in history:
             arr = history[key]
             sampled[key] = [float(arr[i]) for i in range(0, len(arr), sample_step)]
+
+    # Preserve the structured diagnostics instead of flattening them into
+    # opaque scalars.  They are needed to diagnose per-BS symmetry breaking.
+    array_keys_to_sample = [
+        'decision_counts_by_bs', 'bs_residual_by_bs',
+        'energy_queue_by_bs', 'energy_actual_by_bs',
+        'policy_prob_mean_by_bs',
+    ]
+    for key in array_keys_to_sample:
+        if key in history:
+            arr = history[key]
+            sampled[key] = [
+                np.asarray(arr[i], dtype=float).tolist()
+                for i in range(0, len(arr), sample_step)
+            ]
 
     # delta_t 轨迹单独存（全部帧，用于收敛分析）
     if 'delta_t' in history:
         sampled['delta_t'] = [float(x) for x in history['delta_t']]
     sampled['Loss'] = history.get('Loss', [])
     sampled['Loss_per_BS'] = history.get('Loss_per_BS', [])
+
+    fixed_half_start = metric_bundle['fixed_half_start']
+
+    def mean_from(key, start):
+        values = np.asarray(history.get(key, []), dtype=float)
+        if values.size == 0 or len(values) <= start:
+            return None
+        return np.mean(values[start:], axis=0).tolist()
+
+    def max_from(key):
+        values = np.asarray(history.get(key, []), dtype=float)
+        if values.size == 0:
+            return None
+        return np.max(values, axis=0).tolist()
+
+    def last_from(key):
+        values = np.asarray(history.get(key, []), dtype=float)
+        if values.size == 0:
+            return None
+        return values[-1].tolist()
+
+    selected = np.asarray(
+        history.get('candidate_baseline_selected', []), dtype=float)
+    improvement = np.asarray(
+        history.get('candidate_baseline_improvement', []), dtype=float)
+
+    candidate_diagnostics = None
+    if selected.size:
+        candidate_diagnostics = {
+            'baseline_selected_fraction_all': float(np.mean(selected)),
+            'baseline_selected_fraction_fixed_half': float(
+                np.mean(selected[fixed_half_start:])),
+            'original_minus_best_baseline_G1_mean_all': float(
+                np.mean(improvement)),
+            'original_minus_best_baseline_G1_mean_fixed_half': float(
+                np.mean(improvement[fixed_half_start:])),
+        }
 
     payload = {
         'meta': {
@@ -414,6 +470,19 @@ def _save_metrics_json(log_path, history, param_name, param_val,
             'fixed_last_1000': metric_bundle['fixed_last_1000'],
             'max_e_queue': float(np.max(history.get('E_queue_bs_max', [0]))),
             'final_e_queue': float(history.get('E_queue_bs_max', [0])[-1]) if history.get('E_queue_bs_max') else 0.0,
+            'candidate_diagnostics': candidate_diagnostics,
+            'structured_diagnostics': {
+                'fixed_half_mean_decision_counts_by_bs': mean_from(
+                    'decision_counts_by_bs', fixed_half_start),
+                'fixed_half_mean_bs_residual_by_bs': mean_from(
+                    'bs_residual_by_bs', fixed_half_start),
+                'fixed_half_mean_energy_actual_by_bs': mean_from(
+                    'energy_actual_by_bs', fixed_half_start),
+                'max_energy_queue_by_bs': max_from('energy_queue_by_bs'),
+                'final_energy_queue_by_bs': last_from('energy_queue_by_bs'),
+                'fixed_half_mean_policy_probability_by_bs': mean_from(
+                    'policy_prob_mean_by_bs', fixed_half_start),
+            },
         },
         'trajectory': sampled,
     }

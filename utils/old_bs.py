@@ -64,6 +64,114 @@ def budget_limited_old_frequency(cfg, workload, fraction):
     return np.where(total > 0, frequency, 0.0)[..., 0]
 
 
+def continuation_budgeted_old_service(
+        cfg, workload, previous_shares, ages, fraction):
+    """Continue old-work shares, age them, then enforce an energy budget.
+
+    The previous per-user frequency shares are retained for queues that are
+    still active.  A newly active queue falls back to its proportional-work
+    share.  Multiplication by ``max(age, 1)`` gives older head-of-line work
+    priority, after which shares are normalized independently at every BS.
+
+    Unlike proportional allocation, unequal shares can finish at different
+    times.  The aggregate frequency is therefore found by monotone bisection
+    on the exact capped-service energy expression.  The returned allocation
+    never exceeds either ``f_max_BS`` or ``fraction * E_max_BS`` per BS.
+    """
+    workload = np.asarray(workload, float)
+    previous_shares = np.asarray(previous_shares, float)
+    ages = np.asarray(ages, float)
+    if workload.ndim != 2:
+        raise ValueError('workload must have shape (BS, user)')
+    if previous_shares.shape != workload.shape or ages.shape != workload.shape:
+        raise ValueError('previous_shares and ages must match workload shape')
+    if np.any(~np.isfinite(previous_shares)) or np.any(previous_shares < 0):
+        raise ValueError('previous_shares must be finite and nonnegative')
+    if np.any(~np.isfinite(ages)) or np.any(ages < 0):
+        raise ValueError('ages must be finite and nonnegative')
+    if not 0.0 < float(fraction) <= 1.0:
+        raise ValueError('budget fraction must be in (0, 1]')
+
+    active = workload > 1e-9
+    total = workload.sum(axis=1, keepdims=True)
+    proportional = np.divide(
+        workload, total, out=np.zeros_like(workload), where=total > 0)
+    carried = np.where(active & (previous_shares > 0),
+                       previous_shares, proportional)
+    priority = carried * np.where(active, np.maximum(ages, 1.0), 0.0)
+    priority_total = priority.sum(axis=1, keepdims=True)
+    shares = np.divide(
+        priority, priority_total, out=proportional.copy(),
+        where=priority_total > 0)
+    shares = np.where(active, shares, 0.0)
+    shares /= np.where(
+        shares.sum(axis=1, keepdims=True) > 0,
+        shares.sum(axis=1, keepdims=True), 1.0)
+
+    # Before any queue survives for more than one old-work epoch, the
+    # continuation rule is mathematically identical to budgeted proportional
+    # service.  Reuse that exact path so equivalent treatments cannot diverge
+    # merely because one uses an analytic inversion and the other bisection.
+    if np.allclose(shares, proportional, rtol=0.0, atol=1e-15):
+        shares = proportional.copy()
+        aggregate_frequency = budget_limited_old_frequency(
+            cfg, workload, fraction)
+        processed, energy, occupied = old_bs_service_at_frequency(
+            cfg, workload, aggregate_frequency)
+        return {
+            'processed': processed,
+            'energy': energy,
+            'occupied': occupied,
+            'aggregate_frequency': aggregate_frequency,
+            'frequency_shares': shares,
+            'ages': ages.copy(),
+        }
+
+    budget = float(fraction) * cfg.E_max_BS
+    aggregate_frequency = np.zeros(workload.shape[0])
+
+    def energy_at(node, aggregate):
+        frequencies = shares[node] * aggregate
+        processed = np.minimum(
+            workload[node], frequencies * cfg.tau / cfg.phi)
+        return float(np.sum(
+            cfg.kappa1 * cfg.phi * frequencies ** 2 * processed))
+
+    for node in range(workload.shape[0]):
+        if total[node, 0] <= 1e-9:
+            continue
+        if energy_at(node, cfg.f_max_BS) <= budget * (1 + 1e-12):
+            aggregate_frequency[node] = cfg.f_max_BS
+            continue
+        low, high = 0.0, float(cfg.f_max_BS)
+        for _ in range(80):
+            middle = 0.5 * (low + high)
+            if energy_at(node, middle) <= budget:
+                low = middle
+            else:
+                high = middle
+        aggregate_frequency[node] = low
+
+    frequencies = shares * aggregate_frequency[:, None]
+    processed = np.minimum(
+        workload, frequencies * cfg.tau / cfg.phi)
+    energy = np.sum(
+        cfg.kappa1 * cfg.phi * frequencies ** 2 * processed, axis=1)
+    completion = np.divide(
+        cfg.phi * workload, frequencies,
+        out=np.full_like(workload, np.inf), where=frequencies > 0)
+    occupied = np.where(
+        active, np.minimum(cfg.tau, completion), 0.0).max(axis=1)
+    return {
+        'processed': processed,
+        'energy': energy,
+        'occupied': occupied,
+        'aggregate_frequency': aggregate_frequency,
+        'frequency_shares': shares,
+        'ages': ages.copy(),
+    }
+
+
 def joint_dpp_frequency_candidates(cfg, workload, energy_queue,
                                    transition_times=()):
     """Return deterministic old-frequency candidates for joint DPP scoring.
@@ -130,7 +238,12 @@ def old_bs_service(cfg, workload, energy_queue):
         raise RuntimeError(
             'joint_dpp old service must be selected jointly with the current '
             'candidate; use old_bs_service_at_frequency')
+    elif cfg.old_bs_policy == 'continuation_budgeted':
+        raise RuntimeError(
+            'continuation_budgeted requires environment share and age state; '
+            'use continuation_budgeted_old_service')
     elif cfg.old_bs_policy != 'legacy':
         raise ValueError(
-            'old_bs_policy must be legacy, energy_aware, budgeted, or joint_dpp')
+            'old_bs_policy must be legacy, energy_aware, budgeted, '
+            'continuation_budgeted, or joint_dpp')
     return old_bs_service_at_frequency(cfg, workload, frequency[..., 0])

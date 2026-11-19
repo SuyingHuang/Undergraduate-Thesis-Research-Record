@@ -35,6 +35,56 @@ class PhysicalAccountingTests(unittest.TestCase):
         np.testing.assert_allclose(env.T_BS_left_prev, expected_time)
         self.assertGreater(env.T_BS_left_prev[0], legacy_time[0])
 
+    def test_continuation_budgeted_tracks_surviving_backlog_age_and_share(self):
+        cfg, env, agent = bookkeeping_fixture()
+        cfg.old_bs_policy = 'continuation_budgeted'
+        cfg.continuation_old_bs_energy_budget_fraction = 0.75
+        env.L_BS_left_prev_vec[:] = 100e6
+        env.Q_bs[:] = env.L_BS_left_prev_vec
+        env.old_bs_backlog_age[:] = 2.0
+        env.prepare_frame()
+        action, L = fixed_action(env, agent)
+        plan_shares = action['details']['old_bs_frequency_shares'].copy()
+        env.step(action, L)
+        surviving = action['details']['l_left_old_bs'] > 1e-9
+        np.testing.assert_allclose(
+            env.old_bs_backlog_age[surviving], 3.0)
+        np.testing.assert_allclose(
+            env.old_bs_previous_shares[surviving], plan_shares[surviving])
+
+    def test_continuation_inherits_current_frequency_for_new_residual(self):
+        from config import SystemConfig
+        from core.env import SAGINEnvironment
+        from core.agents.lda_agent import LDAAgent
+
+        cfg = SystemConfig()
+        cfg.I, cfg.J, cfg.use_uav_relay = 1, 2, False
+        cfg.old_bs_policy = 'continuation_budgeted'
+        cfg.continuation_old_bs_energy_budget_fraction = 0.75
+        cfg._update_bandwidth_params()
+        env = SAGINEnvironment(cfg)
+        env.current_snr_ue_leo = np.ones((1, 2))
+        agent = LDAAgent.__new__(LDAAgent)
+        agent.cfg = cfg
+        env.prepare_frame()
+        workload = np.full((1, 2), 100e6)
+        local = np.zeros((1, 2), dtype=int)
+        bs_mask = np.ones((1, 2), dtype=bool)
+        sat_mask = np.zeros((1, 2), dtype=bool)
+        f_bs = np.array([[1e8, 2e8]])
+        score, details = agent.calculate_objective(
+            env, workload, local, bs_mask, sat_mask, f_bs,
+            np.zeros((1, 2)), np.full((1, 2), cfg.f_max_UE),
+            np.zeros((1, 2)), np.full((1, 2), cfg.tau),
+            old_bs_plan=env.current_old_bs_plan,
+        )
+        action = {'l': local, 'b': np.ones((1, 2)), 'f_bs': f_bs,
+                  'G1': score, 'details': details}
+        env.step(action, workload)
+        np.testing.assert_allclose(
+            env.old_bs_previous_shares, [[1 / 3, 2 / 3]])
+        np.testing.assert_allclose(env.old_bs_backlog_age, [[1, 1]])
+
     def test_satellite_backlog_has_single_source(self):
         _,env,_ = bookkeeping_fixture()
         env.sat_ledger = [np.array([[10e6]])]

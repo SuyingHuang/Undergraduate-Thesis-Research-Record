@@ -84,7 +84,7 @@ def run_simulation(cfg, agent_class, algorithm_name="Algorithm", agent_kwargs=No
     通用实验运行器
     :param agent_kwargs: dict, 可选的agent属性字典
     :param preset_L: np.array (sim_frames, I, J), 预生成的任务序列
-    :param seed: 环境/信道随机种子，在仿真循环前重置 np.random
+    :param seed: 环境/信道随机种子，控制初始化样本池和逐帧信道抽样
     :param policy_seed: 可选的策略随机种子，独立控制 DNN 初始化和回放采样
     """
     print(f"\n==================================================")
@@ -95,13 +95,24 @@ def run_simulation(cfg, agent_class, algorithm_name="Algorithm", agent_kwargs=No
     # context just to be seeded.  Unknown agents keep the historical behaviour.
     agent_uses_cuda = bool(getattr(agent_class, 'uses_dnn', True))
 
-    # Keep the historical caller-controlled behavior when policy_seed is not
-    # supplied.  Diagnostics can set it explicitly and then reset only NumPy
-    # to ``seed`` below, separating policy randomness from the environment.
+    # The policy seed controls network initialization and replay sampling.
+    # With no explicit policy_seed, preserve the caller's policy RNG state.
     if policy_seed is not None:
         set_seed(policy_seed, use_cuda=agent_uses_cuda)
 
-    env = SAGINEnvironment(cfg)
+    # Satellite/UAV fading pools are sampled inside the environment constructor.
+    # Seeding only the frame loop is too late: identical draw indices would then
+    # select different pool values for each policy seed. Restore the policy's
+    # NumPy stream after construction so environment setup cannot consume it.
+    if seed is None:
+        env = SAGINEnvironment(cfg)
+    else:
+        policy_numpy_state = np.random.get_state()
+        try:
+            np.random.seed(seed)
+            env = SAGINEnvironment(cfg)
+        finally:
+            np.random.set_state(policy_numpy_state)
     agent = agent_class(cfg)
 
     if agent_kwargs:
@@ -126,6 +137,8 @@ def run_simulation(cfg, agent_class, algorithm_name="Algorithm", agent_kwargs=No
     env.history['service_new_bs_by_bs'] = []
     env.history['old_bs_occupied_by_bs'] = []
     env.history['old_bs_aggregate_frequency_by_bs'] = []
+    env.history['old_bs_frequency_shares'] = []
+    env.history['old_bs_age_by_user'] = []
     env.history['policy_prob_mean_by_bs'] = []
 
     # 重置信道随机种子，确保不同算法在同一 seed 下信道序列完全一致
@@ -183,6 +196,16 @@ def run_simulation(cfg, agent_class, algorithm_name="Algorithm", agent_kwargs=No
             (np.asarray(aggregate_old_frequency, dtype=float).tolist()
              if aggregate_old_frequency is not None
              else [np.nan] * cfg.I))
+        old_shares = details.get('old_bs_frequency_shares')
+        old_ages = details.get('old_bs_ages')
+        env.history['old_bs_frequency_shares'].append(
+            (np.asarray(old_shares, dtype=float).tolist()
+             if old_shares is not None
+             else np.full((cfg.I, cfg.J), np.nan).tolist()))
+        env.history['old_bs_age_by_user'].append(
+            (np.asarray(old_ages, dtype=float).tolist()
+             if old_ages is not None
+             else np.full((cfg.I, cfg.J), np.nan).tolist()))
         prob_by_bs = action.get('debug', {}).get('prob_mean_by_bs')
         env.history['policy_prob_mean_by_bs'].append(
             list(prob_by_bs) if prob_by_bs is not None else [np.nan] * cfg.I)

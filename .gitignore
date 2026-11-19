@@ -1,6 +1,7 @@
 # Source and tests are versioned; generated artifacts and private materials are not.
 .idea/
 .vscode/
+.codex/codex_preview.md
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -78,6 +78,20 @@ class LinuxCompatibilityTests(unittest.TestCase):
         self.assertIn(f'CUDA_VISIBLE_DEVICES={FORMAL_GPU_UUID}', gpu_env)
         self.assertIn(f'LDA_EXPECTED_GPU_UUID={FORMAL_GPU_UUID}', gpu_env)
 
+    def test_task_input_oracle_service_is_resumable_and_rate_limited(self):
+        service = (
+            REPO_ROOT / 'systemd/lda-task-input-oracle.service').read_text()
+        launcher = (
+            REPO_ROOT / 'scripts/run_task_input_oracle_service').read_text()
+        control = (REPO_ROOT / 'scripts/task_input_oraclectl').read_text()
+        self.assertIn('Restart=on-failure', service)
+        self.assertIn('StartLimitBurst=3', service)
+        self.assertIn('KillMode=control-group', service)
+        self.assertIn('--resume "$run_dir"', launcher)
+        self.assertIn('--results-dir "$run_dir"', launcher)
+        self.assertIn('loginctl show-user', control)
+        self.assertIn('enable-linger', control)
+
     def test_formal_gpu_gate_rejects_uuid_mismatch_before_gpu_access(self):
         env = os.environ.copy()
         env.update({

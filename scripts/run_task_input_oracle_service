@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+python_bin="${PYTHON_BIN:?PYTHON_BIN must be set by task-input-oracle.env}"
+run_dir="${LDA_TASK_INPUT_ORACLE_RUN_DIR:?LDA_TASK_INPUT_ORACLE_RUN_DIR must be set}"
+
+cd "$repo_dir"
+mkdir -p "$repo_dir/logs/session" "$(dirname -- "$run_dir")"
+
+common_args=(
+    --frames 512
+    --sample-every 8
+    --train-env-seeds 42 123 456 789
+    --eval-env-seeds 1000 2003 3141 6283
+    --policy-seeds 42 123 456 789
+    --top-k 1 2 4 8 16 32 64
+    --i-count 3
+    --j-count 4
+    --hidden-dim 640
+    --epochs 100
+    --batch-size 64
+    --loss-tail 20
+    --delta 0.5
+    --coordinate-rounds 3
+    --epsilon-rel 0.01
+    --max-oracle-bits 12
+    --device cpu
+    --torch-threads 1
+    --workers 8
+)
+
+if [[ -f "$run_dir/manifest.json" ]]; then
+    echo "Resuming task-input Oracle from $run_dir"
+    exec "$python_bin" -X utf8 analysis/run_task_input_oracle.py \
+        "${common_args[@]}" --resume "$run_dir"
+fi
+
+if [[ -e "$run_dir" ]]; then
+    echo "Run directory exists without a manifest; refusing unsafe reuse: $run_dir" >&2
+    exit 2
+fi
+
+echo "Starting task-input Oracle in $run_dir"
+exec "$python_bin" -X utf8 analysis/run_task_input_oracle.py \
+    "${common_args[@]}" --results-dir "$run_dir"

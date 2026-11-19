@@ -13,6 +13,7 @@ from core.optimizers.coupled import node_metrics, recover_primal
 from tests.helpers import bookkeeping_fixture, small_config
 from utils.old_bs import (
     budget_limited_old_frequency,
+    continuation_budgeted_old_service,
     joint_dpp_frequency_candidates,
     old_bs_service,
     old_bs_service_at_frequency,
@@ -144,6 +145,32 @@ class CoupledTests(unittest.TestCase):
                     cfg, workload, np.zeros(cfg.I))
                 self.assertTrue(np.all(
                     energy <= fraction * cfg.E_max_BS * (1 + 1e-9)))
+
+    def test_continuation_budgeted_first_service_matches_proportional_budget(self):
+        cfg = SystemConfig()
+        workload = np.array([[8e6, 12e6] + [0.0] * (cfg.J - 2)])
+        cfg.old_bs_policy = 'budgeted'
+        cfg.old_bs_energy_budget_fraction = 0.75
+        expected = old_bs_service(cfg, workload, np.zeros(1))
+        actual = continuation_budgeted_old_service(
+            cfg, workload, np.zeros_like(workload),
+            np.ones_like(workload), 0.75)
+        for value, wanted in zip(
+                (actual['processed'], actual['energy'], actual['occupied']),
+                expected):
+            np.testing.assert_array_equal(value, wanted)
+
+    def test_continuation_budgeted_retains_shares_and_prioritizes_age(self):
+        cfg = SystemConfig()
+        workload = np.array([[10e6, 10e6] + [0.0] * (cfg.J - 2)])
+        previous = np.array([[0.75, 0.25] + [0.0] * (cfg.J - 2)])
+        ages = np.array([[1.0, 3.0] + [0.0] * (cfg.J - 2)])
+        plan = continuation_budgeted_old_service(
+            cfg, workload, previous, ages, 0.75)
+        np.testing.assert_allclose(
+            plan['frequency_shares'][0, :2], [0.5, 0.5])
+        self.assertLessEqual(
+            plan['energy'][0], 0.75 * cfg.E_max_BS * (1 + 1e-9))
 
     def test_explicit_old_frequency_preserves_proportions_and_accounting(self):
         cfg = SystemConfig()

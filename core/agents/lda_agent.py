@@ -283,9 +283,18 @@ class LDAAgent:
                     )
                     f_bs_all[k] = f_bs.ravel()
             else:
+                shared_old_plan = getattr(env, 'current_old_bs_plan', None)
+                if shared_old_plan is not None:
+                    old_bs_plans = [shared_old_plan] * K
+                    old_left_per_bs = np.sum(
+                        env.L_BS_left_prev_vec
+                        - shared_old_plan['processed'], axis=1)
+                else:
+                    old_left_per_bs = None
                 f_bs_all = self.bs_opt.optimize_multi_candidate(
                     L_to_bs_stack, env.Q_bs.ravel(), env.E_BS,
-                    T_tran_bs_stack, env.T_BS_left_prev)       # (K, N)
+                    T_tran_bs_stack, env.T_BS_left_prev,
+                    old_left_per_bs=old_left_per_bs)           # (K, N)
 
             f_sat_all = self.leo_opt.optimize_multi_candidate(
                 L_to_sat_stack, env.Q_sat.ravel(),
@@ -448,6 +457,9 @@ class LDAAgent:
         t_proc_loc_new = self.cfg.tau
         l_proc_loc_new = np.minimum(L_loc, (f_local * t_proc_loc_new) / phi)
 
+        if (old_bs_plan is None
+                and self.cfg.old_bs_policy == 'continuation_budgeted'):
+            old_bs_plan = getattr(env, 'current_old_bs_plan', None)
         if old_bs_plan is None:
             old_occupied_for_new = env.T_BS_left_prev
         else:
@@ -471,12 +483,16 @@ class LDAAgent:
             l_proc_old_bs, e_old, old_bs_occupied = old_bs_service(
                 self.cfg, env.L_BS_left_prev_vec, env.E_BS)
             old_bs_aggregate_frequency = None
+            old_bs_frequency_shares = None
+            old_bs_ages = None
         else:
             l_proc_old_bs = np.asarray(old_bs_plan['processed'], dtype=float)
             e_old = np.asarray(old_bs_plan['energy'], dtype=float)
             old_bs_occupied = np.asarray(old_bs_plan['occupied'], dtype=float)
             old_bs_aggregate_frequency = np.asarray(
                 old_bs_plan['aggregate_frequency'], dtype=float)
+            old_bs_frequency_shares = old_bs_plan.get('frequency_shares')
+            old_bs_ages = old_bs_plan.get('ages')
 
         l_left_old_bs = np.maximum(0.0, env.L_BS_left_prev_vec - l_proc_old_bs)
         l_left_bs_total = l_left_old_bs + l_left_bs_new
@@ -579,6 +595,8 @@ class LDAAgent:
             't_next_left_bs_scalar': t_next_left_bs_scalar.flatten(),
             'old_bs_occupied': old_bs_occupied,
             'old_bs_aggregate_frequency': old_bs_aggregate_frequency,
+            'old_bs_frequency_shares': old_bs_frequency_shares,
+            'old_bs_ages': old_bs_ages,
         }
 
         return G1, details

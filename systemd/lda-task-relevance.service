@@ -1,0 +1,25 @@
+[Unit]
+Description=Resumable controlled task relevance experiment
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record
+Environment=PYTHONUNBUFFERED=1
+Environment=MPLBACKEND=Agg
+Environment=MPLCONFIGDIR=/tmp/lda-task-relevance-mpl
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+Environment=TASK_RELEVANCE_WORKERS=16
+Environment=TASK_RELEVANCE_DEVICE=cuda:0
+Environment=TASK_RELEVANCE_RUN_DIR=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/results/task_relevance/controlled_long_cuda_seedfix_20260926
+ExecStart=/bin/bash /home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/scripts/run_task_relevance
+StandardOutput=journal
+StandardError=journal
+KillMode=control-group
+TimeoutStopSec=120
+Restart=no
+
+[Install]
+WantedBy=default.target

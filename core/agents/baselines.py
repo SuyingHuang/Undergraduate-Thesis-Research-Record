@@ -50,9 +50,15 @@ class HeuristicAgent(LDAAgent):
 
         # A. 基站资源分配 (批量: I*J 用户一次处理)
         T_tran_bs = np.where(mask_bs, L_to_bs / R_bs, 0.0)
+        old_bs_plan = getattr(env, 'current_old_bs_plan', None)
+        old_left_per_bs = None
+        if old_bs_plan is not None:
+            old_left_per_bs = np.sum(
+                env.L_BS_left_prev_vec - old_bs_plan['processed'], axis=1)
         f_bs_all = self.bs_opt.optimize_batched(
             L_to_bs.ravel(), env.Q_bs.ravel(), env.E_BS,
-            T_tran_bs.ravel(), env.T_BS_left_prev)
+            T_tran_bs.ravel(), env.T_BS_left_prev,
+            old_left_per_bs=old_left_per_bs)
         f_bs = f_bs_all.reshape(I, J)
 
         # B. 卫星资源分配
@@ -64,7 +70,8 @@ class HeuristicAgent(LDAAgent):
         # C. 复用父类的计算目标函数逻辑
         G1, details = self.calculate_objective(
             env, L_t, l_mat, mask_bs, mask_sat,
-            f_bs, f_sat, f_local, T_tran_bs, T_avail_sat
+            f_bs, f_sat, f_local, T_tran_bs, T_avail_sat,
+            old_bs_plan=old_bs_plan,
         )
 
         sol = {

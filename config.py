@@ -87,23 +87,29 @@ class SystemConfig:
         # Coupled primal scoring; legacy is retained for controlled comparisons.
         self.resource_solver = 'coupled'
         self.completion_enum_limit = 4
+        self.completion_neighbor_budget = 1
         self.include_baseline_candidates = True
         self.audit_baseline_candidates = True
         self.paoi_ablation = 'none'  # none, upper, lower, both (AC always both)
-        # legacy, energy_aware, budgeted, or joint_dpp.  joint_dpp performs a
-        # candidate-coupled bounded search and is not the production default.
+        # legacy, energy_aware, budgeted, continuation_budgeted, or joint_dpp.
+        # joint_dpp performs a candidate-coupled bounded search and is not the
+        # production default.
         self.old_bs_policy = 'legacy'
         # The budgeted diagnostic caps carry-over work at half of the nominal
         # per-frame BS budget.  This leaves nominal headroom, but current-task
         # energy is still controlled by DPP rather than a hard residual cap.
         self.old_bs_energy_budget_fraction = 0.5
+        # continuation_budgeted uses the same hard old-work energy cap, while
+        # retaining the preceding frame's per-user shares and scaling them by
+        # head-of-line backlog age.
+        self.continuation_old_bs_energy_budget_fraction = 0.75
         self.joint_dpp_old_frequency_grid_points = 9
         self.joint_dpp_include_budgeted_witness = True
         self.joint_dpp_budgeted_witness_fraction = 0.75
         self.lr = 1e-3  # 学习率
         self.batch_size = 64  # 训练批次大小
         self.memory_capacity =1024   # 经验回放池容量
-        self.train_interval = 10  # 每多少帧训练一次
+        self.train_interval = 5  # 每多少帧训练一次
         # LDA1 instability ablations.  Defaults preserve the production path;
         # diagnostic runners override these explicitly.
         self.online_training_enabled = True

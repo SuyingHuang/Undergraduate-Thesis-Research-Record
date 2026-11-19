@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record
+export ENERGY_DEBT_FRAMES=8192
+export ENERGY_DEBT_OUTPUT_DIR="$repo/results/energy_debt/budgeted75_task_relevance_long_20260927"
+exec /bin/bash "$repo/scripts/run_energy_debt_pilot"

@@ -1,0 +1,27 @@
+[Unit]
+Description=Resumable task-input Oracle ablation
+After=default.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record
+Environment=PYTHONUNBUFFERED=1
+Environment=MPLBACKEND=Agg
+Environment=MPLCONFIGDIR=/tmp/lda-task-input-oracle-mpl
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+EnvironmentFile=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/systemd/task-input-oracle.env
+ExecStart=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/scripts/run_task_input_oracle_service
+StandardOutput=append:/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/logs/session/task_input_oracle_formal_v2.out
+StandardError=append:/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record/logs/session/task_input_oracle_formal_v2.out
+KillMode=control-group
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

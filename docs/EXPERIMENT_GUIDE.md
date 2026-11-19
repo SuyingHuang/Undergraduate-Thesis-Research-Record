@@ -62,6 +62,21 @@ scripts/ldactl formal watch
 scripts/ldactl formal logs
 ```
 
+任务输入 Oracle 消融使用独立的可恢复 service。首次在宿主机启动前确认用户级
+systemd linger 已启用；控制脚本会主动检查，未启用时拒绝启动并给出命令：
+
+```bash
+sudo loginctl enable-linger "$USER"       # 每台宿主机只需执行一次
+scripts/ldactl task-input-oracle start    # SSH 断开后继续
+scripts/ldactl task-input-oracle status   # 查看 service 和 8 个种子检查点
+scripts/ldactl task-input-oracle logs     # Ctrl+C 只停止查看日志
+```
+
+该实验每完成一个环境种子便原子写入独立 NPZ。service 异常退出时最多自动重启
+3 次，并通过 `--resume` 只补未完成种子；参数、输入臂或源码哈希变化时拒绝续跑，
+防止把不同定义的运行混入同一批结果。显式 `stop` 不会触发自动重启，已有检查点
+仍然保留。
+
 统一入口只做参数检查和转发。直接调用 `run_sweeps.py`、`collect_calibration.py`
 或 `scripts/trainctl` 仍受支持。
 

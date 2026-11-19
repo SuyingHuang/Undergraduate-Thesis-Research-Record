@@ -23,6 +23,31 @@ def lyapunov_value(q_bs, q_sat, e_bs,
     )
 
 
+def lyapunov_drift_from_states(q_bs_before, q_sat_before, e_bs_before,
+                               q_bs_after, q_sat_after, e_bs_after,
+                               queue_weight=1.0, energy_weight=1.0):
+    """Evaluate the same Lyapunov difference without subtracting large totals.
+
+    The difference-of-squares identity is accumulated in extended precision.
+    This changes only the numerical audit, not queue or energy accounting.
+    """
+    if queue_weight < 0 or energy_weight < 0:
+        raise ValueError("Lyapunov weights must be non-negative")
+
+    def square_difference(before, after):
+        before = np.asarray(before, dtype=np.longdouble)
+        after = np.asarray(after, dtype=np.longdouble)
+        return np.sum((after - before) * (after + before), dtype=np.longdouble)
+
+    return float(np.longdouble(0.5) * (
+        np.longdouble(queue_weight) * (
+            square_difference(q_bs_before, q_bs_after)
+            + square_difference(q_sat_before, q_sat_after))
+        + np.longdouble(energy_weight)
+        * square_difference(e_bs_before, e_bs_after)
+    ))
+
+
 def drift_decomposition(q_bs, q_sat, e_bs,
                         delta_bs, delta_sat, delta_energy,
                         queue_weight=1.0, energy_weight=1.0):

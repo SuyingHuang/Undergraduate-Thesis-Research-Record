@@ -1,13 +1,16 @@
 import contextlib
 import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from tests.helpers import small_config, bookkeeping_fixture, fixed_action
 from run_sweeps import (_find_convergence_frame, extract_metric_bundle, _ci95,
                         _aggregate_metric_rows, _scenario_hash, _paired_comparisons,
                         _apply_formal_candidate_window_policy,
-                        run_experiment_sweep, main)
+                        _save_metrics_json, run_experiment_sweep, main)
 from config import SystemConfig
 from collect_calibration import (compute_raw_terms, log_damped_scale,
                                  reference_scale, run_single_seed)
@@ -248,6 +251,53 @@ class ExperimentTests(unittest.TestCase):
                 main(['--help'])
             self.assertEqual(error.exception.code,0)
             run.assert_not_called()
+
+    def test_cli_can_select_only_first_four_experiments(self):
+        selected = ['Exp1_J', 'Exp2_L', 'Exp3_fUE', 'Exp4_K']
+        with patch('run_sweeps.run_experiment_sweep') as run:
+            main(['--experiments', *selected, '--frames', '1',
+                  '--seeds', '42', '--workers', '1'])
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list], selected)
+
+    def test_metrics_json_preserves_one_step_and_structured_diagnostics(self):
+        history = {
+            'Cost': [1., 2., 3., 4.],
+            'Q_total': [1., 2., 3., 4.],
+            'E_virt_bs': [1., 2., 3., 4.],
+            'E_virt_sat': [1., 2., 3., 4.],
+            'E_queue_bs_max': [0., 1., 2., 3.],
+            'candidate_original_G1': [4., 3., 2., 1.],
+            'candidate_COB_G1': [3., 3., 3., 3.],
+            'candidate_MTD_G1': [2., 2., 2., 2.],
+            'candidate_baseline_improvement': [2., 1., 0., -1.],
+            'candidate_baseline_selected': [1., 1., 0., 0.],
+            'decision_counts_by_bs': [
+                [[0., 2., 1.]], [[0., 2., 1.]],
+                [[0., 1., 2.]], [[0., 1., 2.]],
+            ],
+            'bs_residual_by_bs': [[1.], [2.], [3.], [4.]],
+            'energy_actual_by_bs': [[10.], [20.], [30.], [40.]],
+            'energy_queue_by_bs': [[0.], [5.], [2.], [1.]],
+            'policy_prob_mean_by_bs': [[.8], [.7], [.4], [.3]],
+        }
+        bundle = extract_metric_bundle(history)
+        cfg = small_config()
+        with tempfile.TemporaryDirectory() as directory:
+            path = _save_metrics_json(
+                str(Path(directory) / 'run.log'), history, 'K_p', .1,
+                'LDA', 42, 4, bundle, 'adaptive', cfg)
+            payload = json.loads(Path(path).read_text())
+        diagnostics = payload['summary']['candidate_diagnostics']
+        self.assertEqual(diagnostics['baseline_selected_fraction_all'], .5)
+        self.assertEqual(
+            diagnostics['baseline_selected_fraction_fixed_half'], 0.)
+        structured = payload['summary']['structured_diagnostics']
+        self.assertEqual(
+            structured['fixed_half_mean_decision_counts_by_bs'],
+            [[0., 1., 2.]])
+        self.assertEqual(structured['max_energy_queue_by_bs'], [5.])
+        self.assertIn('candidate_original_G1', payload['trajectory'])
 
     def test_calibration_terms_match_decision_score(self):
         cfg,env,agent = bookkeeping_fixture()

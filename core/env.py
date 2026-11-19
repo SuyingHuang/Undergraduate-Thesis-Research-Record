@@ -3,9 +3,9 @@ from core.channels.bs_channel import BSChannel
 from core.channels.satellite_channel import SatelliteChannel
 from core.channels.uavr_channel import SimplifiedUAVRelayChannel
 from core.optimizers.uavr_optimizer import UAVRelayOptimizer
-from utils.lyapunov import lyapunov_value
+from utils.lyapunov import lyapunov_drift_from_states, lyapunov_value
 from utils.objective import objective_coefficients
-from utils.old_bs import old_bs_service
+from utils.old_bs import continuation_budgeted_old_service, old_bs_service
 
 
 class SAGINEnvironment:
@@ -72,6 +72,9 @@ class SAGINEnvironment:
 
         self.T_BS_left_prev = np.zeros(I)
         self.L_BS_left_prev_vec = np.zeros((I, J))
+        self.old_bs_backlog_age = np.zeros((I, J))
+        self.old_bs_previous_shares = np.zeros((I, J))
+        self.current_old_bs_plan = None
 
         self.history = {
             'Q_total': [], 'Q_bs': [], 'Q_sat': [],
@@ -102,9 +105,21 @@ class SAGINEnvironment:
         """
         if self._sat_frame_plan is not None:
             return self._sat_frame_plan
-        if self.cfg.old_bs_policy in ('energy_aware', 'budgeted'):
+        if self.cfg.old_bs_policy == 'continuation_budgeted':
+            self.current_old_bs_plan = continuation_budgeted_old_service(
+                self.cfg,
+                self.L_BS_left_prev_vec,
+                self.old_bs_previous_shares,
+                self.old_bs_backlog_age,
+                self.cfg.continuation_old_bs_energy_budget_fraction,
+            )
+            self.T_BS_left_prev = self.current_old_bs_plan['occupied'].copy()
+        elif self.cfg.old_bs_policy in ('energy_aware', 'budgeted'):
+            self.current_old_bs_plan = None
             _, _, self.T_BS_left_prev = old_bs_service(
                 self.cfg, self.L_BS_left_prev_vec, self.E_BS)
+        else:
+            self.current_old_bs_plan = None
         phi, tau = self.cfg.phi, self.cfg.tau
         f_limit_energy = (self.cfg.E_max_Sat / (self.cfg.kappa2 * tau)) ** (1 / 3)
         f_effective = min(self.cfg.f_max_Sat, f_limit_energy)
@@ -270,6 +285,56 @@ class SAGINEnvironment:
         l_left_bs_next = details['l_left_bs_total']
         self.T_BS_left_prev = details.get('t_next_left_bs_scalar', np.zeros(self.cfg.I))
 
+        if self.cfg.old_bs_policy == 'continuation_budgeted':
+            old_remaining = np.asarray(details['l_left_old_bs'], dtype=float)
+            new_remaining = np.asarray(details['l_left_bs'], dtype=float)
+            continuing = old_remaining > 1e-9
+            newly_waiting = (~continuing) & (new_remaining > 1e-9)
+            self.old_bs_backlog_age = np.where(
+                continuing, self.old_bs_backlog_age + 1.0,
+                np.where(newly_waiting, 1.0, 0.0),
+            )
+            applied_shares = np.asarray(
+                details.get('old_bs_frequency_shares',
+                            np.zeros_like(self.old_bs_previous_shares)),
+                dtype=float,
+            )
+            old_component = np.where(continuing, applied_shares, 0.0)
+            old_component_sum = old_component.sum(axis=1, keepdims=True)
+            old_component = np.divide(
+                old_component, old_component_sum,
+                out=np.zeros_like(old_component), where=old_component_sum > 0)
+
+            # A current task that becomes old work inherits its actual current
+            # BS-frequency share.  This is the first continuation boundary;
+            # using workload proportions here would erase the preceding
+            # decision before the policy ever had a chance to continue it.
+            current_frequency = np.where(
+                new_remaining > 1e-9,
+                np.asarray(action.get('f_bs', np.zeros_like(new_remaining)),
+                           dtype=float),
+                0.0,
+            )
+            current_frequency_sum = current_frequency.sum(
+                axis=1, keepdims=True)
+            new_fallback_sum = new_remaining.sum(axis=1, keepdims=True)
+            new_component = np.divide(
+                current_frequency, current_frequency_sum,
+                out=np.divide(
+                    new_remaining, new_fallback_sum,
+                    out=np.zeros_like(new_remaining),
+                    where=new_fallback_sum > 0),
+                where=current_frequency_sum > 0,
+            )
+
+            old_total = old_remaining.sum(axis=1, keepdims=True)
+            new_total = new_remaining.sum(axis=1, keepdims=True)
+            combined = old_component * old_total + new_component * new_total
+            combined_sum = combined.sum(axis=1, keepdims=True)
+            self.old_bs_previous_shares = np.divide(
+                combined, combined_sum, out=np.zeros_like(combined),
+                where=combined_sum > 0)
+
         if np.sum(l_left_bs_next) > 1e-9:
             self.L_BS_left_prev_vec = l_left_bs_next.copy()
         else:
@@ -329,9 +394,15 @@ class SAGINEnvironment:
 
         lyapunov_before = lyapunov_value(q_bs_before, q_sat_before, e_before)
         lyapunov_after = lyapunov_value(self.Q_bs, self.Q_sat, self.E_BS)
-        drift = float(lyapunov_after - lyapunov_before)
+        drift = lyapunov_drift_from_states(
+            q_bs_before, q_sat_before, e_before,
+            self.Q_bs, self.Q_sat, self.E_BS)
         drift_upper = float(details['lyapunov_drift_upper_bound'])
-        drift_tolerance = 1e-9 * max(1.0, abs(drift), abs(drift_upper))
+        drift_tolerance = max(
+            1e-9 * max(1.0, abs(drift), abs(drift_upper)),
+            16 * np.finfo(float).eps
+            * (abs(lyapunov_before) + abs(lyapunov_after)),
+        )
         if drift > drift_upper + drift_tolerance:
             raise RuntimeError("Independent-queue Lyapunov drift bound violated")
         self.history['lyapunov_value'].append(float(lyapunov_after))
@@ -348,10 +419,19 @@ class SAGINEnvironment:
             self.Q_bs, self.Q_sat, self.E_BS,
             queue_weight=weights['queue'], energy_weight=weights['energy'],
         )
-        normalized_drift = float(normalized_after - normalized_before)
+        normalized_drift = lyapunov_drift_from_states(
+            q_bs_before, q_sat_before, e_before,
+            self.Q_bs, self.Q_sat, self.E_BS,
+            queue_weight=weights['queue'], energy_weight=weights['energy'],
+        )
         normalized_upper = float(details['normalized_lyapunov_drift_upper_bound'])
-        normalized_tolerance = 1e-9 * max(
-            1.0, abs(normalized_drift), abs(normalized_upper)
+        normalized_tolerance = max(
+            1e-9 * max(1.0, abs(normalized_drift), abs(normalized_upper)),
+            # A one-frame difference may be tiny beside the accumulated
+            # Lyapunov value.  This is a rounding floor, not a relaxed queue
+            # or energy constraint.
+            16 * np.finfo(float).eps
+            * (abs(normalized_before) + abs(normalized_after)),
         )
         if normalized_drift > normalized_upper + normalized_tolerance:
             raise RuntimeError("Normalized Lyapunov drift bound violated")
@@ -370,3 +450,4 @@ class SAGINEnvironment:
         if 'G1' in action:
             self.history['Reward'].append(-action['G1'])
         self._sat_frame_plan = None
+        self.current_old_bs_plan = None

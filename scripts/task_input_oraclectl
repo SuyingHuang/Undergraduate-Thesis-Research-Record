@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+service="lda-task-input-oracle.service"
+unit_source="$repo_dir/systemd/$service"
+env_file="$repo_dir/systemd/task-input-oracle.env"
+log_file="$repo_dir/logs/session/task_input_oracle_formal_v2.out"
+user_name="$(id -un)"
+user_home="$(getent passwd "$user_name" | cut -d: -f6)"
+unit_dir="${XDG_CONFIG_HOME:-$user_home/.config}/systemd/user"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/task_input_oraclectl {install|start|status|logs|stop|restart}
+
+  install  Link the user service and reload the user systemd manager
+  start    Verify linger, install the unit, and start/resume the experiment
+  status   Show service state and completed environment checkpoints
+  logs     Follow the persistent experiment log (Ctrl+C only stops viewing)
+  stop     Stop the service and all worker processes
+  restart  Restart from existing checkpoints after validating sources/arguments
+EOF
+}
+
+install_unit() {
+    mkdir -p "$unit_dir"
+    ln -sfn "$unit_source" "$unit_dir/$service"
+    systemctl --user daemon-reload
+}
+
+require_linger() {
+    local linger
+    linger="$(loginctl show-user "$user_name" -p Linger --value 2>/dev/null || true)"
+    if [[ "$linger" != "yes" ]]; then
+        echo "User linger is not enabled for $user_name." >&2
+        echo "Run on the host: sudo loginctl enable-linger $user_name" >&2
+        echo "Then reconnect and run this start command again." >&2
+        return 1
+    fi
+}
+
+load_run_dir() {
+    set -a
+    # shellcheck disable=SC1090
+    source "$env_file"
+    set +a
+}
+
+show_status() {
+    local completed=0
+    load_run_dir
+    systemctl --user status "$service" --no-pager --lines=12 || true
+    if [[ -d "$LDA_TASK_INPUT_ORACLE_RUN_DIR" ]]; then
+        completed="$(find "$LDA_TASK_INPUT_ORACLE_RUN_DIR" -maxdepth 1 \
+            -type f -name 'state_bank_env*.npz' | wc -l)"
+    fi
+    echo "Environment checkpoints: $completed/8"
+    echo "Run directory: $LDA_TASK_INPUT_ORACLE_RUN_DIR"
+}
+
+mkdir -p "$repo_dir/logs/session"
+
+case "${1:-}" in
+    install)
+        install_unit
+        echo "Installed $service"
+        ;;
+    start)
+        require_linger
+        install_unit
+        systemctl --user start "$service"
+        echo "Started $service; SSH disconnects will not stop it."
+        show_status
+        ;;
+    status)
+        show_status
+        ;;
+    logs)
+        touch "$log_file"
+        tail -F "$log_file"
+        ;;
+    stop)
+        systemctl --user stop "$service"
+        echo "Stopped $service; completed seed checkpoints were preserved."
+        ;;
+    restart)
+        require_linger
+        install_unit
+        systemctl --user restart "$service"
+        echo "Restarted $service from validated checkpoints."
+        show_status
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac

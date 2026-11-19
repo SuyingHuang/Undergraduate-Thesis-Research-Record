@@ -181,7 +181,8 @@ class LegacyBS_Optimizer:
         self._last_lambda = (lambda_low + lambda_high) / 2
         return f_final
 
-    def optimize_batched(self, L_all, Q_all, E_per_bs, T_tran_all, T_left_per_bs):
+    def optimize_batched(self, L_all, Q_all, E_per_bs, T_tran_all,
+                         T_left_per_bs, old_left_per_bs=None):
         """
         批量求解所有 BS 的频率分配 (I*J 用户一次性向量化)。
         各 BS 独立二分搜索各自的 lambda，每轮迭代所有用户并行计算。
@@ -412,16 +413,21 @@ class BS_Optimizer(LegacyBS_Optimizer):
     def optimize_vectorized(self, L_t, Q_t, E_t, T_tran, T_left_prev):
         return self.optimize(L_t, Q_t, E_t, T_tran, T_left_prev)
 
-    def optimize_batched(self, L_all, Q_all, E_per_bs, T_tran_all, T_left_per_bs):
+    def optimize_batched(self, L_all, Q_all, E_per_bs, T_tran_all,
+                         T_left_per_bs, old_left_per_bs=None):
         if self.cfg.resource_solver == 'legacy':
             return super().optimize_batched(L_all, Q_all, E_per_bs, T_tran_all, T_left_per_bs)
         return np.concatenate([
             self.optimize(L_all[i*self.cfg.J:(i+1)*self.cfg.J],
                           Q_all[i*self.cfg.J:(i+1)*self.cfg.J], E_per_bs[i],
-                          T_tran_all[i*self.cfg.J:(i+1)*self.cfg.J], T_left_per_bs[i])
+                          T_tran_all[i*self.cfg.J:(i+1)*self.cfg.J],
+                          T_left_per_bs[i],
+                          old_left=(None if old_left_per_bs is None else
+                                    old_left_per_bs[i]))
             for i in range(self.cfg.I)])
 
-    def optimize_multi_candidate(self, L_stack, Q_all, E_per_bs, T_tran_stack, T_left_per_bs):
+    def optimize_multi_candidate(self, L_stack, Q_all, E_per_bs, T_tran_stack,
+                                 T_left_per_bs, old_left_per_bs=None):
         if self.cfg.resource_solver == 'legacy':
             return super().optimize_multi_candidate(L_stack, Q_all, E_per_bs, T_tran_stack, T_left_per_bs)
 
@@ -443,17 +449,21 @@ class BS_Optimizer(LegacyBS_Optimizer):
                 sl = slice(i * J, (i + 1) * J)
                 L_node, Q_node = L_stack[k, sl], Q_all[sl]
                 T_node = T_tran_stack[k, sl]
+                if old_left_per_bs is None:
+                    old_processed, _, _ = old_bs_service(
+                        self.cfg, np.asarray(Q_node)[None, :],
+                        np.array([E_per_bs[i]]))
+                    old_left = max(
+                        0.0,
+                        float(np.sum(Q_node)) - float(old_processed.sum()))
+                else:
+                    old_left = max(0.0, float(old_left_per_bs[i]))
                 key = self._cache_key(
-                    L_node, Q_node, E_per_bs[i], T_node, T_left_per_bs[i])
+                    L_node, Q_node, E_per_bs[i], T_node,
+                    T_left_per_bs[i], old_left=old_left)
                 if hasattr(self, '_primal_cache') and key in self._primal_cache:
                     result[k, sl] = self._primal_cache[key]
                     continue
-
-                old_processed, _, _ = old_bs_service(
-                    self.cfg, np.asarray(Q_node)[None, :],
-                    np.array([E_per_bs[i]]))
-                old_left = max(
-                    0.0, float(np.sum(Q_node)) - float(old_processed.sum()))
                 recovered = recover_primal(
                     L_node, Q_node,
                     self.cfg.tau - np.maximum(T_node, T_left_per_bs[i]),

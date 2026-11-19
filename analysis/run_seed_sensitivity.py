@@ -53,6 +53,7 @@ TRACE_KEYS = (
     'energy_old_bs_by_bs', 'energy_new_bs_by_bs',
     'service_old_bs_by_bs', 'service_new_bs_by_bs',
     'old_bs_occupied_by_bs', 'old_bs_aggregate_frequency_by_bs',
+    'old_bs_frequency_shares', 'old_bs_age_by_user',
     'policy_prob_mean_by_bs', 'candidate_baseline_improvement',
     'candidate_baseline_selected',
 )

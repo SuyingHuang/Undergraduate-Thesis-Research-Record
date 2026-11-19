@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+python_bin="${PYTHON_BIN:-/home/hp/miniconda3/envs/sagin/bin/python3.11}"
+run_dir="${TASK_RELEVANCE_RUN_DIR:-$repo_dir/results/task_relevance/controlled_long_20260924}"
+device="${TASK_RELEVANCE_DEVICE:-cpu}"
+
+if [[ "$device" == cuda:0 ]]; then
+    set -a
+    source "$repo_dir/systemd/formal-gpu.env"
+    set +a
+    python_bin="$PYTHON_BIN"
+    bash "$repo_dir/scripts/formal_gpu_gate"
+fi
+
+mkdir -p "$(dirname -- "$run_dir")"
+
+cd "$repo_dir"
+echo "Experiment: $run_dir"
+echo "Persistent log: $run_dir.log"
+exec flock -n -E 73 "$run_dir.lock" \
+    "$python_bin" -u analysis/run_task_relevance.py \
+    --workers "${TASK_RELEVANCE_WORKERS:-4}" \
+    --device "$device" \
+    --results-dir "$run_dir" >> "$run_dir.log" 2>&1

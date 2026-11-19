@@ -49,6 +49,8 @@ from config import SystemConfig
 def treatment_name(policy, fraction=None, joint_grid_points=9):
     if policy == 'legacy':
         return 'legacy'
+    if policy == 'continuation_budgeted':
+        return 'continuation_budgeted'
     if policy == 'joint_dpp':
         return f'joint_dpp_g{int(joint_grid_points)}_w75'
     digits = f'{float(fraction):.6f}'.rstrip('0').rstrip('.').replace('.', 'p')
@@ -70,6 +72,8 @@ def configuration(load_mbit, task_std_mbit, users_per_bs, frames, device,
     cfg.old_bs_policy = policy
     if policy == 'budgeted':
         cfg.old_bs_energy_budget_fraction = float(fraction)
+    if policy == 'continuation_budgeted':
+        cfg.continuation_old_bs_energy_budget_fraction = float(fraction)
     if policy == 'joint_dpp':
         cfg.joint_dpp_old_frequency_grid_points = int(joint_grid_points)
     cfg.progress_log_interval = max(1, min(500, frames // 4))
@@ -174,6 +178,12 @@ def feedback_metrics(history, frames):
     if old_frequency.size and np.any(np.isfinite(old_frequency[start:])):
         output['old_bs_aggregate_frequency_Hz_per_node'] = float(
             np.nanmean(old_frequency[start:]))
+    old_age = np.asarray(history.get('old_bs_age_by_user', []), float)
+    if old_age.size and np.any(np.isfinite(old_age)):
+        finite_age = np.where(np.isfinite(old_age), old_age, 0.0)
+        output['max_old_bs_age_frames'] = float(np.max(finite_age))
+        output['aged_old_bs_frame_fraction'] = float(np.mean(
+            np.max(finite_age, axis=(1, 2)) > 1.0))
 
     # This standardized pooled linearization is only a screening proxy because
     # it does not condition on every exogenous state.
@@ -356,6 +366,7 @@ def write_summary(directory, rows, failures):
         'old_service_Mbit_per_node', 'new_service_Mbit_per_node',
         'old_occupied_s_per_node',
         'old_bs_aggregate_frequency_Hz_per_node',
+        'max_old_bs_age_frames', 'aged_old_bs_frame_fraction',
         'max_energy_queue_slope_J_per_frame',
         'feedback_spectral_radius_ols',
         'beta_required_all_arrivals_p95',
@@ -396,6 +407,7 @@ def main(argv=None):
     parser.add_argument('--budget-fractions', nargs='+', type=float,
                         required=True)
     parser.add_argument('--include-joint-dpp', action='store_true')
+    parser.add_argument('--include-continuation', action='store_true')
     parser.add_argument('--joint-dpp-grid-points', type=int, default=9)
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--device', default='cpu')
@@ -448,6 +460,11 @@ def main(argv=None):
 
     policies = [('legacy', None)] + [
         ('budgeted', fraction) for fraction in args.budget_fractions]
+    if args.include_continuation:
+        if len(args.budget_fractions) != 1:
+            parser.error(
+                '--include-continuation requires exactly one budget fraction')
+        policies.append(('continuation_budgeted', args.budget_fractions[0]))
     if args.include_joint_dpp:
         policies.append(('joint_dpp', None))
     tasks = [

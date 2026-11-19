@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=/home/hp/projects/LDA/Undergraduate-Thesis-Research-Record
+run="${ENERGY_DEBT_OUTPUT_DIR:-$repo/results/energy_debt/budgeted75_task_relevance_pilot_20260927}"
+frames="${ENERGY_DEBT_FRAMES:-2048}"
+cd "$repo"
+set -a
+source systemd/formal-gpu.env
+set +a
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/lda-energy-debt-pilot-mpl
+bash scripts/formal_gpu_gate
+mkdir -p "$run"
+exec flock -n -E 73 "$run.lock" \
+    "$PYTHON_BIN" -u analysis/run_energy_queue_pilot.py \
+    --frames "$frames" --output "$run" >> "$run.log" 2>&1
