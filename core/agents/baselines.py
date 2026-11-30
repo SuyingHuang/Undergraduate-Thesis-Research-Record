@@ -32,6 +32,10 @@ class HeuristicAgent(LDAAgent):
         """
         给定固定的卸载决策 (l_mat, b_mat)，调用下层优化器分配资源并计算指标
         """
+        if getattr(self.cfg, 'channel_backend', 'legacy') == 'spaceagent':
+            R_bs, R_sat, T_prop = self._resolve_platform_rates(
+                env, L_t, R_bs, R_sat, T_prop)
+            b_mat = self._available_action(env, l_mat, b_mat, L_t, R_bs, R_sat, T_prop)
         env.prepare_frame()
         I, J = self.cfg.I, self.cfg.J
         mask_bs = (l_mat == 0) & (b_mat == 1)
@@ -49,7 +53,8 @@ class HeuristicAgent(LDAAgent):
         f_local = np.ones((I, J)) * self.cfg.f_max_UE
 
         # A. 基站资源分配 (批量: I*J 用户一次处理)
-        T_tran_bs = np.where(mask_bs, L_to_bs / R_bs, 0.0)
+        T_tran_bs = np.where(
+            mask_bs, env.platform_bs_transmission_time(L_to_bs, R_bs), 0.0)
         old_bs_plan = getattr(env, 'current_old_bs_plan', None)
         old_left_per_bs = None
         if old_bs_plan is not None:
@@ -62,7 +67,8 @@ class HeuristicAgent(LDAAgent):
         f_bs = f_bs_all.reshape(I, J)
 
         # B. 卫星资源分配
-        T_tran_sat = np.where(mask_sat, L_to_sat / R_sat, 0.0)
+        T_tran_sat = np.divide(L_to_sat, R_sat, out=np.zeros_like(L_to_sat, dtype=float),
+                               where=mask_sat & (R_sat > 0))
         T_avail_sat = np.maximum(0, self.cfg.tau - T_tran_sat - T_prop)
         f_sat_flat = self.leo_opt.optimize_vectorized(L_to_sat.flatten(), env.Q_sat.flatten(), T_avail_sat.flatten())
         f_sat = f_sat_flat.reshape(I, J)
@@ -115,7 +121,13 @@ class MTDAgent(HeuristicAgent):
         l_mat = check_local_feasibility(L_t, f_local, self.cfg)  # l=1 本地，l=0 必须卸载
 
         # 2. 对必须卸载的任务(l=0)，选传输延迟最小的 k_sat 个给卫星，其余给基站
-        _, b_mat = baseline_actions(l_mat, L_t, R_sat, k_sat)
+        ranking_local = l_mat
+        if getattr(self.cfg, 'channel_backend', 'legacy') == 'spaceagent':
+            R_bs, R_sat, T_prop = self._resolve_platform_rates(
+                env, L_t, R_bs, R_sat, T_prop)
+            _, sat_ok = env.platform_route_feasibility(L_t, R_bs, R_sat, T_prop)
+            ranking_local = np.where(sat_ok, l_mat, 1)
+        _, b_mat = baseline_actions(ranking_local, L_t, R_sat, k_sat)
 
         return self._evaluate_fixed_action(env, L_t, R_bs, R_sat, T_prop, l_mat, b_mat)
 

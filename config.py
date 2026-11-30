@@ -52,6 +52,9 @@ class SystemConfig:
         self.tau = 5.0
         self.sim_frames = 4096
         self.use_uav_relay = True   # 是否启用 UAV 中继增强星地链路
+        self.channel_backend = 'legacy'  # 'spaceagent' requires an explicit scenario
+        self.spaceagent_root = None
+        self.spaceagent_scenario = None  # mapping or JSON path
 
         # --- 8. 计算与能耗 (BS & Sat) ---
         self.E_max_BS = 180.0

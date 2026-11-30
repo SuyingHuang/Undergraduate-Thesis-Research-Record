@@ -52,10 +52,10 @@ def compute_raw_terms(env, details, cfg):
     return float(term_q), float(term_p), float(term_e_bs)
 
 
-def run_single_seed(frames, seed, verbose=True):
+def run_single_seed(frames, seed, verbose=True, config=None, workloads=None):
     """单种子运行，返回 (term_q_arr, term_p_arr, term_e_arr)"""
     set_seed(seed)
-    cfg = SystemConfig()
+    cfg = SystemConfig() if config is None else config
     cfg.sim_frames = frames
 
     env = SAGINEnvironment(cfg)
@@ -65,8 +65,11 @@ def run_single_seed(frames, seed, verbose=True):
 
     for t in range(frames):
         R_bs, R_sat, T_prop = env.generate_channel_states()
-        noise = np.random.normal(0, cfg.L_std, (cfg.I, cfg.J))
-        L_t = np.maximum(0, cfg.L_mean + noise)
+        if workloads is None:
+            noise = np.random.normal(0, cfg.L_std, (cfg.I, cfg.J))
+            L_t = np.maximum(0, cfg.L_mean + noise)
+        else:
+            L_t = workloads[t].copy()
 
         action = agent.select_action(env, L_t, R_bs, R_sat, T_prop, t=t)
         # Match candidate scoring: collect from the decision-time state, before step.
@@ -92,11 +95,11 @@ def run_single_seed(frames, seed, verbose=True):
 
 def _run_calibration_seed(args):
     """Pickle-safe worker that keeps each seed's RNG and model isolated."""
-    frames, seed = args
-    return seed, *run_single_seed(frames, seed, verbose=False)
+    frames, seed, config, workloads = args
+    return seed, *run_single_seed(frames, seed, verbose=False, config=config, workloads=workloads)
 
 
-def run_calibration(frames=200, seeds=None, workers=1):
+def run_calibration(frames=200, seeds=None, workers=1, config=None, protocol=None):
     if seeds is None:
         seeds = [42, 123, 456, 789, 1024]
     if frames < 1 or workers < 1:
@@ -104,7 +107,7 @@ def run_calibration(frames=200, seeds=None, workers=1):
     if len(set(seeds)) != len(seeds):
         raise ValueError("calibration seeds must be unique")
 
-    cfg = SystemConfig()
+    cfg = SystemConfig() if config is None else config
 
     print(f"{'='*60}")
     print(f"  G1 三项量级标定")
@@ -114,11 +117,16 @@ def run_calibration(frames=200, seeds=None, workers=1):
     print(f"  E_max_BS = {cfg.E_max_BS}")
     print(f"{'='*60}\n")
 
+    workloads = {}
+    if protocol is not None:
+        from run_sweeps import platform_workloads
+        workloads = {seed: platform_workloads(protocol, seed, calibration=True) for seed in seeds}
+
     all_q, all_p, all_e = [], [], []
 
     if workers == 1:
         seed_results = [
-            (seed, *run_single_seed(frames, seed, verbose=True))
+            (seed, *run_single_seed(frames, seed, verbose=True, config=config, workloads=workloads.get(seed)))
             for seed in seeds
         ]
     else:
@@ -127,7 +135,7 @@ def run_calibration(frames=200, seeds=None, workers=1):
         with ProcessPoolExecutor(max_workers=worker_count,
                                  mp_context=context) as executor:
             seed_results = list(executor.map(
-                _run_calibration_seed, [(frames, seed) for seed in seeds]))
+                _run_calibration_seed, [(frames, seed, config, workloads.get(seed)) for seed in seeds]))
 
     for seed, tq, tp, te in seed_results:
         if workers != 1:
@@ -222,25 +230,53 @@ def run_calibration(frames=200, seeds=None, workers=1):
     return stack_q, stack_p, stack_e, (damped_q, damped_p, damped_e)
 
 
+def platform_calibration_seeds(available, count, explicit):
+    if count is not None and not 1 <= count <= len(available):
+        raise ValueError('--n_seeds must be between 1 and the number of calibration seeds')
+    seeds = ([int(s.strip()) for s in explicit.split(',')] if explicit
+             else available[:count])
+    if len(set(seeds)) != len(seeds) or any(seed not in available for seed in seeds):
+        raise ValueError('seeds must be unique calibration protocol seeds')
+    return seeds
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--frames', type=int, default=200,
                         help='每个种子的帧数 (默认 200，此时 DNN 尚未开始训练)')
-    parser.add_argument('--n_seeds', type=int, default=5,
+    parser.add_argument('--n_seeds', type=int, default=None,
                         help='种子数量 (默认 5)')
     parser.add_argument('--seeds', type=str, default=None,
                         help='手动指定种子列表，逗号分隔，如 "42,123,456"')
     parser.add_argument('--workers', type=int, default=1,
                         help='并行种子进程数（默认 1，正式五种子标定可设为 5）')
+    parser.add_argument('--platform-protocol', help='frozen platform protocol JSON')
+    parser.add_argument('--output', help='new structured calibration JSON path')
+    parser.add_argument('--smoke', action='store_true', help='label short platform calibration as smoke')
     args = parser.parse_args()
-
-    if args.seeds:
-        seeds = [int(s.strip()) for s in args.seeds.split(',')]
-    else:
-        seeds = [42 + i * 100 for i in range(args.n_seeds)]
 
     if args.frames < 1 or args.workers < 1:
         parser.error('frames and workers must be positive')
-    if len(set(seeds)) != len(seeds):
-        parser.error('seeds must be unique')
-    run_calibration(frames=args.frames, seeds=seeds, workers=args.workers)
+    if args.platform_protocol:
+        if not args.output:
+            parser.error('--output is required for platform calibration')
+        from run_sweeps import platform_config, write_platform_calibration
+        protocol, cfg, binding = platform_config(args.platform_protocol)
+        try:
+            seeds = platform_calibration_seeds(protocol['calibration']['seeds'], args.n_seeds, args.seeds)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not args.smoke:
+            args.frames = protocol['calibration']['frames']
+            seeds = protocol['calibration']['seeds']
+        _, _, _, scales = run_calibration(args.frames, seeds, args.workers, cfg, protocol)
+        write_platform_calibration(args.output, binding, scales, args.frames, seeds,
+                                   args.smoke, protocol, args.platform_protocol)
+    else:
+        if args.output or args.smoke:
+            parser.error('--output and --smoke require --platform-protocol')
+        seeds = ([int(s.strip()) for s in args.seeds.split(',')] if args.seeds
+                 else [42 + i * 100 for i in range(args.n_seeds if args.n_seeds is not None else 5)])
+        if len(set(seeds)) != len(seeds):
+            parser.error('seeds must be unique')
+        run_calibration(frames=args.frames, seeds=seeds, workers=args.workers)

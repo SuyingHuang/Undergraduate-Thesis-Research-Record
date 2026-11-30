@@ -16,7 +16,6 @@ import torch
 import multiprocessing
 import subprocess
 import traceback
-from scipy.stats import t as student_t
 from datetime import datetime
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -31,13 +30,17 @@ from config import SystemConfig
 from core.agents.lda_agent import LDAAgent
 from core.agents.baselines import ACAgent, COBAgent, MTDAgent
 from main import run_simulation
-
-# 论文显示名称映射
-DISPLAY = {'LDA': 'LDA1', 'AC': 'LDA2', 'COB': 'COB', 'MTD': 'MTD'}
+# Re-exported for existing callers and tests; keep the names importable from
+# run_sweeps exactly as before the statistics extraction.
+from analysis.sweep_statistics import (
+    DISPLAY, METRICS, _aggregate_metric_rows, _ci95,
+    _extract_metrics_from_start, _find_convergence_frame,
+    _metric_tuple_to_dict, _paired_comparisons,
+    _tail_stability_diagnostic, extract_metric_bundle,
+)
 
 E_MAX_BS = SystemConfig().E_max_BS
 E_ANOMALY_THRESHOLD = E_MAX_BS * 10
-METRICS = ('PAoI', 'E_BS', 'E_LEO', 'Q')
 DEFAULT_MAX_WORKERS = 8
 LEARNING_ALGORITHMS = frozenset(('LDA', 'AC'))
 # Pinned in _worker_sweep and recorded in the manifest; changing it changes the
@@ -254,103 +257,6 @@ def _git_worktree_dirty():
         return bool(status.strip())
     except (OSError, subprocess.CalledProcessError):
         return None
-
-
-def _ci95(values):
-    vals = np.array([v for v in values if np.isfinite(v)], dtype=float)
-    n = len(vals)
-    if n == 0:
-        return np.nan, np.nan, np.nan, 0
-    mean = float(np.mean(vals))
-    std = float(np.std(vals, ddof=1)) if n > 1 else np.nan
-    ci = float(student_t.ppf(0.975, n - 1) * std / np.sqrt(n)) if n > 1 else np.nan
-    return mean, std, ci, n
-
-
-def _metric_tuple_to_dict(paoi, e_bs, e_sat, q):
-    return {
-        'PAoI': float(paoi) if not np.isnan(paoi) else np.nan,
-        'E_BS': float(e_bs) if not np.isnan(e_bs) else np.nan,
-        'E_LEO': float(e_sat) if not np.isnan(e_sat) else np.nan,
-        'Q': float(q) if not np.isnan(q) else np.nan,
-    }
-
-
-def _extract_metrics_from_start(history, start_idx):
-    avg_paoi = np.mean(history['Cost'][start_idx:])
-    avg_q = np.mean(history['Q_total'][start_idx:])
-    avg_e_bs = np.mean(history.get('E_actual_bs', history['E_virt_bs'])[start_idx:])
-    avg_e_sat = np.mean(history['E_virt_sat'][start_idx:])
-    return _metric_tuple_to_dict(avg_paoi, avg_e_bs, avg_e_sat, avg_q)
-
-
-def _find_convergence_frame(history, delta_min=None, delta_max=None):
-    """Legacy field name: window-shrink diagnostic, NOT proof of convergence.
-
-    -1: no exploration window (heuristic); 0: no sustained low window;
-    >0: first frame after the last above-threshold observation.
-    """
-    values = history.get('delta_t', [])
-    if not values:
-        return -1
-    if (delta_min is not None and delta_max is not None
-            and np.isclose(delta_min, delta_max)):
-        return 0
-    delta = np.asarray(values, dtype=float)
-    threshold = (SystemConfig().delta_min if delta_min is None else delta_min) * 1.1
-    if not np.all(np.isfinite(delta)) or delta[-1] > threshold:
-        return 0
-    above = np.flatnonzero(delta > threshold)
-    return int(above[-1] + 1) if len(above) else 1
-
-
-def extract_metric_bundle(history, delta_min=None, delta_max=None):
-    conv_frame = _find_convergence_frame(history, delta_min, delta_max)
-    if conv_frame > 0:
-        adaptive_start = conv_frame
-    elif conv_frame == -1:
-        adaptive_start = 0
-    else:
-        adaptive_start = int(len(history['Cost']) * 0.2)
-
-    n_used = len(history['Cost']) - adaptive_start
-    if n_used < max(10, len(history['Cost']) * 0.1):
-        adaptive_start = int(len(history['Cost']) * 0.2)
-
-    fixed_half_start = int(len(history['Cost']) * 0.5)
-    fixed_last_1000_start = max(0, len(history['Cost']) - 1000)
-    return {
-        'conv_frame': conv_frame,
-        'adaptive_start': adaptive_start,
-        'fixed_half_start': fixed_half_start,
-        'fixed_last_1000_start': fixed_last_1000_start,
-        'adaptive': _extract_metrics_from_start(history, adaptive_start),
-        'fixed_half': _extract_metrics_from_start(history, fixed_half_start),
-        'fixed_last_1000': _extract_metrics_from_start(history, fixed_last_1000_start),
-        'stability': _tail_stability_diagnostic(history, fixed_half_start),
-    }
-
-
-def _tail_stability_diagnostic(history, start_idx, blocks=4, tolerance=0.10):
-    """Advisory block-mean diagnostic; never filters seeds or proves convergence."""
-    diagnostics = {}
-    for key in ('Cost', 'Q_total', 'E_queue_bs_max'):
-        values = np.asarray(history.get(key, [])[start_idx:], dtype=float)
-        chunks = [x for x in np.array_split(values, blocks) if len(x)]
-        means = np.array([np.mean(x) for x in chunks], dtype=float)
-        if len(means) < blocks or not np.all(np.isfinite(means)):
-            diagnostics[key] = {'stable': False, 'relative_range': np.nan,
-                                'block_means': means.tolist()}
-            continue
-        denominator = max(abs(float(np.mean(means))), 1e-9)
-        relative_range = float(np.ptp(means) / denominator)
-        diagnostics[key] = {'stable': relative_range <= tolerance,
-                            'relative_range': relative_range,
-                            'block_means': means.tolist()}
-    diagnostics['all_stable'] = all(item['stable'] for item in diagnostics.values()
-                                    if isinstance(item, dict))
-    diagnostics['tolerance'] = tolerance
-    return diagnostics
 
 
 def _save_metrics_json(log_path, history, param_name, param_val,
@@ -646,106 +552,6 @@ def _write_csv(path, rows, fieldnames):
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
-
-
-def _aggregate_metric_rows(rows, algos, param_values, cleaned=False):
-    results = {DISPLAY[algo_name]: {m: [] for m in METRICS} for algo_name, _ in algos}
-    for data in results.values():
-        for metric in METRICS:
-            data[f'{metric}_std'] = []
-            data[f'{metric}_ci95'] = []
-        data['failed'] = []
-        data['n_valid'] = []
-        data['n_failed'] = []
-
-    summary_rows = []
-    for algo_name, _ in algos:
-        algo_disp = DISPLAY[algo_name]
-        for param_val in param_values:
-            group = [r for r in rows if r['algo'] == algo_name and r['param_val'] == param_val]
-            if cleaned and algo_name in ('LDA', 'AC') and len([r for r in group if not r['failed']]) > 2:
-                keep = []
-                for row in group:
-                    row = dict(row)
-                    adaptive_window = (
-                        row.get('candidate_window_policy', 'adaptive')
-                        == 'adaptive'
-                    )
-                    if ((not row['failed']) and adaptive_window
-                            and not (0 < row['conv_frame']
-                                    < row['sim_frames'] * 0.5)):
-                        row['cleaned_out'] = True
-                        row['clean_reason'] = 'conv_frame_outside_first_half'
-                    keep.append(row)
-                group = keep
-
-            if cleaned:
-                usable = [r for r in group if not r['failed'] and not r.get('cleaned_out')]
-                n_cleaned = sum(1 for r in group if r.get('cleaned_out'))
-            else:
-                usable = [r for r in group if not r['failed']]
-                n_cleaned = 0
-            n_failed = sum(1 for r in group if r['failed'])
-            failed_combo = len(usable) == 0
-
-            stats_by_metric = {}
-            for metric in METRICS:
-                mean, std, ci, n = _ci95([r[metric] for r in usable])
-                stats_by_metric[metric] = (mean, std, ci, n)
-                results[algo_disp][metric].append(mean)
-                results[algo_disp][f'{metric}_std'].append(std)
-                results[algo_disp][f'{metric}_ci95'].append(ci)
-
-            results[algo_disp]['failed'].append(failed_combo)
-            results[algo_disp]['n_valid'].append(len(usable))
-            results[algo_disp]['n_failed'].append(n_failed)
-
-            base = {
-                'view': 'cleaned' if cleaned else 'raw',
-                'param_val': param_val,
-                'algo': algo_name,
-                'algo_display': algo_disp,
-                'n_total': len(group),
-                'n_valid': len(usable),
-                'n_failed': n_failed,
-                'n_cleaned': n_cleaned,
-                'failed_combo': failed_combo,
-            }
-            for metric, (mean, std, ci, n) in stats_by_metric.items():
-                base[f'{metric}_mean'] = mean
-                base[f'{metric}_std'] = std
-                base[f'{metric}_ci95'] = ci
-                base[f'{metric}_n'] = n
-            summary_rows.append(base)
-
-    return results, summary_rows
-
-
-def _paired_comparisons(rows, param_values, reference='LDA'):
-    """Paired, same-seed differences (algorithm - reference) with t intervals."""
-    output = []
-    algorithms = sorted({row['algo'] for row in rows if row['algo'] != reference})
-    for value in param_values:
-        reference_rows = {row['seed']: row for row in rows
-                          if row['param_val'] == value and row['algo'] == reference
-                          and not row['failed']}
-        for algorithm in algorithms:
-            algorithm_rows = {row['seed']: row for row in rows
-                              if row['param_val'] == value and row['algo'] == algorithm
-                              and not row['failed']}
-            seeds = sorted(set(reference_rows) & set(algorithm_rows))
-            record = {'param_val': value, 'reference': reference,
-                      'algorithm': algorithm, 'paired_seeds': seeds, 'n_pairs': len(seeds)}
-            for metric in METRICS:
-                differences = [algorithm_rows[s][metric] - reference_rows[s][metric]
-                               for s in seeds]
-                mean, std, ci, n = _ci95(differences)
-                record[f'{metric}_difference_mean'] = mean
-                record[f'{metric}_difference_std'] = std
-                record[f'{metric}_difference_ci95'] = ci
-                record[f'{metric}_n'] = n
-            output.append(record)
-    return output
 
 
 def run_experiment_sweep(sweep_name, param_name, param_values, algos, cfg,
@@ -1154,5 +960,247 @@ def main(argv=None):
                              task_retries=args.task_retries)
 
 
+# Opt-in frozen continuous platform baseline. Legacy sweep CLI remains unchanged.
+_PLATFORM_PROTOCOL_SHA = 'c033dc2921903b62d6fbf17a62b403faa912a74b1ec94ea2fc11d326fea1247e'
+
+
+def _file_sha(path):
+    with open(path, 'rb') as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def platform_config(protocol_path):
+    from dataclasses import asdict
+    from pathlib import Path
+    from core.channels.spaceagent_frame import LdaRadioConfig
+    import spaceagentenv
+
+    protocol_path = Path(protocol_path).resolve()
+    if _file_sha(protocol_path) != _PLATFORM_PROTOCOL_SHA:
+        raise ValueError('frozen protocol hash mismatch')
+    protocol = json.loads(protocol_path.read_text(encoding='utf-8'))
+    scene = protocol_path.parent / protocol['scene_file']
+    root = (Path(__file__).resolve().parent / protocol['snapshot_project_path']).resolve()
+    manifest = root / 'SHA256SUMS'
+    if _file_sha(scene) != protocol['scene_sha256'] or _file_sha(manifest) != protocol['snapshot_manifest_sha256']:
+        raise ValueError('scene or snapshot manifest hash mismatch')
+    subprocess.run(['sha256sum', '--check', '--quiet', 'SHA256SUMS'], cwd=root, check=True)
+    if not Path(spaceagentenv.__file__).resolve().is_relative_to(root):
+        raise ValueError('imported SpaceAgentEnv does not belong to frozen snapshot')
+    cfg = SystemConfig()
+    cfg.channel_backend, cfg.spaceagent_root, cfg.spaceagent_scenario = 'spaceagent', str(root), str(scene)
+    if (cfg.I, cfg.J, cfg.tau, cfg.L_mean, cfg.L_std, cfg.resource_solver, cfg.old_bs_policy) != (
+            protocol['I'], protocol['J'], protocol['frame_seconds'], protocol['workload_mean_bits'],
+            protocol['workload_std_bits'], protocol['resource_solver'], protocol['old_bs_policy']):
+        raise ValueError('default configuration does not match frozen protocol')
+    if asdict(LdaRadioConfig.from_system_config(cfg)) != protocol['radio']:
+        raise ValueError('radio configuration does not match frozen protocol')
+    binding = {'protocol_sha256': _PLATFORM_PROTOCOL_SHA, 'backend': cfg.channel_backend,
+               'scene_sha256': protocol['scene_sha256'],
+               'snapshot_manifest_sha256': protocol['snapshot_manifest_sha256'],
+               'config': _config_snapshot(cfg),
+               'source_sha256': {name: _file_sha(Path(__file__).resolve().parent / name)
+                                 for name in ('config.py', 'core/env.py', 'main.py',
+                                              'core/agents/baselines.py', 'core/agents/lda_agent.py',
+                                              'core/channels/spaceagent_frame.py',
+                                              'collect_calibration.py', 'run_sweeps.py')}}
+    return protocol, cfg, binding
+
+
+_CALIBRATION_METHOD = 'median of seed medians; active energy; log damping 0.5'
+
+
+def write_platform_calibration(path, binding, scales, frames, seeds, smoke, protocol, protocol_path):
+    expected_protocol, _, expected_binding = platform_config(protocol_path)
+    if protocol != expected_protocol or binding != expected_binding:
+        raise ValueError('calibration protocol or binding mismatch')
+    payload = {'schema_version': 1, 'binding': binding, 'frames': frames, 'seeds': seeds,
+               'training': False, 'smoke': smoke, 'method': _CALIBRATION_METHOD,
+               'scales': dict(zip(('Q_ref', 'PAoI_ref', 'E_ref'), scales))}
+    if len(scales) != 3:
+        raise ValueError('invalid calibration scales')
+    _validate_platform_calibration(payload, expected_binding, expected_protocol, True)
+    with open(path, 'x', encoding='utf-8') as handle:
+        json.dump(payload, handle, indent=2, allow_nan=False, default=_json_default)
+
+
+def _validate_platform_calibration(data, binding, protocol, allow_smoke):
+    if type(data.get('schema_version')) is not int or data['schema_version'] != 1 or data.get('binding') != binding or data.get('training') is not False:
+        raise ValueError('calibration binding or training mismatch')
+    if data.get('method') != _CALIBRATION_METHOD:
+        raise ValueError('calibration method mismatch')
+    if type(data.get('smoke')) is not bool:
+        raise ValueError('calibration smoke label missing')
+    if data['smoke']:
+        if not allow_smoke:
+            raise ValueError('smoke calibration cannot be used for a non-smoke run')
+    frames, seeds = data.get('frames'), data.get('seeds')
+    if (type(frames) is not int or not 1 <= frames <= protocol['frames'] or
+            not isinstance(seeds, list) or not seeds or
+            any(type(seed) is not int or not 0 <= seed < 2**32 for seed in seeds) or
+            len(set(seeds)) != len(seeds) or
+            any(seed not in protocol['calibration']['seeds'] for seed in seeds)):
+        raise ValueError('invalid calibration sample definition')
+    if not data['smoke'] and (frames != protocol['calibration']['frames'] or
+          data.get('seeds') != protocol['calibration']['seeds']):
+        raise ValueError('calibration sample definition mismatch')
+    scales = data.get('scales')
+    if not isinstance(scales, dict) or set(scales) != {'Q_ref', 'PAoI_ref', 'E_ref'} or not all(
+            type(v) in (int, float) and np.isfinite(v) and v > 0 for v in scales.values()):
+        raise ValueError('invalid calibration scales')
+
+
+def load_platform_calibration(path, binding, protocol, allow_smoke=False):
+    with open(path, encoding='utf-8') as handle:
+        data = json.load(handle)
+    _validate_platform_calibration(data, binding, protocol, allow_smoke)
+    return data
+
+
+def platform_workloads(protocol, seed, calibration=False):
+    allowed = protocol['calibration']['seeds'] if calibration else protocol['seeds']
+    if type(seed) is not int or seed not in allowed:
+        raise ValueError('seed is not in frozen protocol')
+    rng = np.random.RandomState(seed)
+    shape = (protocol['frames'], protocol['I'], protocol['J'])
+    workloads = np.maximum(0, protocol['workload_mean_bits'] +
+                           rng.normal(0, protocol['workload_std_bits'], shape))
+    expected = protocol['workload_hashes'].get(str(seed))
+    if expected is not None and _scenario_hash(workloads) != expected:
+        raise ValueError('full workload hash mismatch')
+    if expected is None and (not calibration or seed in protocol['seeds']):
+        raise ValueError('full workload hash missing')
+    return workloads
+
+
+def platform_pass_mask(cfg, protocol):
+    from datetime import timedelta
+    from core.env import SAGINEnvironment
+    env = SAGINEnvironment(cfg)
+    scenario = env._space_scenario
+    power = protocol['pass_window']['reference_power_w']
+    mask = np.array([env._space_adapter.evaluate_link(
+        'uav_leo', scenario['relay_uav_id'], scenario['satellite_id'],
+        env._space_start + timedelta(seconds=t * cfg.tau), relay_tx_power_w=power
+    )['communication_available'] for t in range(protocol['frames'])], dtype=np.uint8)
+    expected = np.zeros(protocol['frames'], dtype=np.uint8)
+    for first, last in protocol['pass_window']['intervals_zero_based_inclusive']:
+        expected[first:last + 1] = 1
+    if (not np.array_equal(mask, expected) or int(mask.sum()) != protocol['pass_window']['count'] or
+            hashlib.sha256(mask.tobytes()).hexdigest() != protocol['pass_window']['mask_sha256_uint8']):
+        raise ValueError('reference pass mask mismatch')
+    return mask
+
+
+def platform_view(history, mask):
+    mask = np.asarray(mask, dtype=bool)
+    n = len(mask)
+    keys = ('Cost', 'Q_total', 'energy_actual_by_bs', 'uavr_energy',
+            'decision_counts_by_bs', 'platform_frames')
+    if any(key not in history or len(history[key]) != n for key in keys):
+        raise ValueError('incomplete full-resolution history')
+    if not mask.any():
+        return {'frames': 0, 'weighted_delay_penalty': None, 'queue_bits_per_user': None,
+                'bs_energy_j_per_node': None, 'relay_tx_energy_j': None,
+                'satellite_transmitting_users': None, 'relay_used_users': None}
+    def mean(key):
+        values = np.asarray(history[key], dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError(f'non-finite history: {key}')
+        return float(values[mask].mean())
+    actual_sat = [np.asarray(frame['decision']['satellite_transmission_s'], float) > 0
+                  for frame in history['platform_frames']]
+    relay = [np.sum(np.asarray(frame['decision']['relay_used'], bool) & actual)
+             for frame, actual in zip(history['platform_frames'], actual_sat)]
+    return {'frames': int(mask.sum()), 'weighted_delay_penalty': mean('Cost'),
+            'queue_bits_per_user': mean('Q_total'), 'bs_energy_j_per_node': mean('energy_actual_by_bs'),
+            'relay_tx_energy_j': mean('uavr_energy'),
+            'satellite_transmitting_users': float(np.asarray([a.sum() for a in actual_sat])[mask].mean()),
+            'relay_used_users': float(np.asarray(relay)[mask].mean())}
+
+
+def run_platform_baseline(protocol_path, calibration_path, output, frames, seeds, smoke=False):
+    from pathlib import Path
+    protocol, cfg, binding = platform_config(protocol_path)
+    if not 1 <= frames <= protocol['frames'] or not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError('invalid frames or seeds')
+    calibration = load_platform_calibration(calibration_path, binding, protocol, smoke)
+    for key, value in calibration['scales'].items():
+        setattr(cfg, key, value)
+    cfg.calibration_id = 'platform_' + _file_sha(calibration_path)
+    cfg.sim_frames = frames
+    workloads = {seed: platform_workloads(protocol, seed) for seed in seeds}
+    mask = platform_pass_mask(cfg, protocol)
+    directory = Path(output)
+    directory.mkdir(parents=True, exist_ok=False)
+    manifest = {'binding': binding, 'config': _config_snapshot(cfg), 'calibration': calibration,
+                'calibration_sha256': _file_sha(calibration_path), 'frames': frames, 'seeds': seeds,
+                'smoke': smoke, 'pass_mask_sha256': hashlib.sha256(mask.tobytes()).hexdigest(),
+                'runtime': {'cuda': _cuda_health_check(), 'git_commit': _git_commit(),
+                            'git_worktree_dirty': _git_worktree_dirty()}, 'runs': []}
+    algorithms = [('LDA', LDAAgent), ('COB', COBAgent), ('MTD', MTDAgent)]
+    for seed in seeds:
+        for name, agent in algorithms:
+            row = {'seed': seed, 'policy_seed': seed, 'algorithm': name,
+                   'workload_sha256': _scenario_hash(workloads[seed]),
+                   'prefix_sha256': _scenario_hash(workloads[seed][:frames]), 'error': None}
+            try:
+                env, _ = run_simulation(copy.deepcopy(cfg), agent, name,
+                                        preset_L=workloads[seed][:frames].copy(), seed=seed, policy_seed=seed)
+                history = env.history
+                from datetime import datetime, timedelta
+                start = datetime.fromisoformat(json.loads(Path(cfg.spaceagent_scenario).read_text(encoding='utf-8'))['timestamp'].replace('Z', '+00:00'))
+                references = [f['reference_relay_link'] for f in history['platform_frames']]
+                if any(datetime.fromisoformat(ref['timestamp'].replace('Z', '+00:00')) != start + timedelta(seconds=t * cfg.tau)
+                       or not np.isclose(ref['tx_power_w'], protocol['pass_window']['reference_power_w'])
+                       for t, ref in enumerate(references)):
+                    raise ValueError('simulation reference timestamp or power mismatch')
+                observed = np.array([ref['communication_available'] for ref in references], dtype=np.uint8)
+                if not np.array_equal(observed, mask[:frames]):
+                    raise ValueError('simulation reference mask mismatch')
+                windows = {'continuous_all': np.ones(frames, dtype=bool),
+                           'fixed_last_half': np.arange(frames) >= frames // 2,
+                           'pass_window': mask[:frames].astype(bool)}
+                row['views'] = {key: platform_view(history, view) for key, view in windows.items()}
+                row['history_file'] = f'{name}_{seed}.json'
+                _save_json(str(directory / row['history_file']), {k: history[k] for k in
+                    ('Cost', 'Q_total', 'energy_actual_by_bs', 'uavr_energy',
+                     'decision_counts_by_bs', 'platform_frames')})
+            except Exception as exc:
+                row['error'] = f'{type(exc).__name__}: {exc}'
+            manifest['runs'].append(row)
+    manifest['paired_differences'] = []
+    for seed in seeds:
+        rows = {r['algorithm']: r for r in manifest['runs'] if r['seed'] == seed}
+        if any(r['error'] for r in rows.values()):
+            continue
+        for other in ('COB', 'MTD'):
+            for view in ('continuous_all', 'fixed_last_half', 'pass_window'):
+                left, right = rows['LDA']['views'][view], rows[other]['views'][view]
+                manifest['paired_differences'].append({'seed': seed, 'comparison': f'LDA-{other}',
+                    'view': view, 'frames': left['frames'], 'differences': {
+                        key: (None if left[key] is None else left[key] - right[key])
+                        for key in left if key != 'frames'}})
+    _save_json(str(directory / 'manifest.json'), manifest)
+    if any(row['error'] for row in manifest['runs']):
+        raise RuntimeError(f'one or more runs failed; see {directory / "manifest.json"}')
+    return manifest
+
+
+def platform_main(argv):
+    parser = argparse.ArgumentParser(description='Frozen continuous platform paired baseline')
+    parser.add_argument('--platform-protocol', required=True)
+    parser.add_argument('--calibration', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--frames', type=int, default=4096)
+    parser.add_argument('--seeds', type=int, nargs='+', default=[42, 123, 456, 789, 1000, 2003, 3141, 6283])
+    parser.add_argument('--smoke', action='store_true')
+    args = parser.parse_args(argv)
+    run_platform_baseline(args.platform_protocol, args.calibration, args.output, args.frames, args.seeds, args.smoke)
+
+
 if __name__ == '__main__':
-    main()
+    if '--platform-protocol' in sys.argv[1:]:
+        platform_main(sys.argv[1:])
+    else:
+        main()

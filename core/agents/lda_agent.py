@@ -96,6 +96,10 @@ class LDAAgent:
         env.prepare_frame()
         f_local = np.ones((I, J)) * self.cfg.f_max_UE
         l_decisions = check_local_feasibility(L_t, f_local, self.cfg)
+        if getattr(self.cfg, 'channel_backend', 'legacy') == 'spaceagent':
+            R_bs, R_sat, T_prop = self._resolve_platform_rates(
+                env, L_t, R_bs, R_sat, T_prop)
+            self._available_action(env, l_decisions, np.ones((I, J)), L_t, R_bs, R_sat, T_prop)
         state_tensor = get_input_vector(
             L_t, env.Q_bs, env.Q_sat, env.E_BS,
             env.T_BS_left_prev, R_bs, R_sat,
@@ -207,6 +211,29 @@ class LDAAgent:
                     proposals.append(proposal)
         return proposals
 
+    def _resolve_platform_rates(self, env, workload, R_bs, R_sat, T_prop):
+        """Finalize the platform budget against this frame's actual tasks.
+
+        Callers that pass the generated reference (normal entry) see the
+        finalized budget.  Explicitly supplied rates remain untouched so
+        unit-level routing checks keep their injected links.
+        """
+        if getattr(self.cfg, 'channel_backend', 'legacy') != 'spaceagent':
+            return R_bs, R_sat, T_prop
+        env.finalize_platform_budget(workload)
+        if env.platform_rates_match(R_bs, R_sat, T_prop):
+            return env.current_platform_rates
+        return R_bs, R_sat, T_prop
+
+    @staticmethod
+    def _available_action(env, local, action, workload, R_bs, R_sat, T_prop):
+        required = (local == 0) & (workload > 0)
+        bs_ok, sat_ok = env.platform_route_feasibility(workload, R_bs, R_sat, T_prop)
+        if np.any(required & ~bs_ok & ~sat_ok):
+            raise ValueError('nonlocal task has no available offload link within frame')
+        return np.where(required & ~bs_ok, 0,
+                        np.where(required & ~sat_ok, 1, action))
+
     def _configure_paoi_ablation(self):
         mode = self.cfg.paoi_ablation
         if mode not in ('none', 'upper', 'lower', 'both'):
@@ -219,6 +246,9 @@ class LDAAgent:
                                    l_mat, b_candidates, solution_cache=None):
         """Allocate resources for a bounded set of complete system actions."""
         I, J = self.cfg.I, self.cfg.J
+        if getattr(self.cfg, 'channel_backend', 'legacy') == 'spaceagent':
+            b_candidates = [self._available_action(env, l_mat, b, L_t, R_bs, R_sat, T_prop)
+                            for b in b_candidates]
         if solution_cache is None:
             solution_cache = {}
 
@@ -257,13 +287,15 @@ class LDAAgent:
             L_to_bs = np.where(mask_bs, L_t, 0.0)
             L_to_bs_stack[k] = L_to_bs.ravel()
 
-            T_tran_bs = np.where(mask_bs, L_to_bs / R_bs, 0.0)
+            T_tran_bs = np.where(
+                mask_bs, env.platform_bs_transmission_time(L_to_bs, R_bs), 0.0)
             T_tran_bs_stack[k] = T_tran_bs.ravel()
 
             L_to_sat = np.where(mask_sat, L_t, 0.0)
             L_to_sat_stack[k] = L_to_sat.ravel()
 
-            T_tran_sat = np.where(mask_sat, L_to_sat / R_sat, 0.0)
+            T_tran_sat = np.divide(L_to_sat, R_sat, out=np.zeros_like(L_to_sat, dtype=float),
+                                   where=mask_sat & (R_sat > 0))
             T_avail_sat_raw = self.cfg.tau - T_tran_sat - T_prop
             validate_sat_time_constraint(T_avail_sat_raw, mask_sat, T_prop, T_tran_sat)
             T_avail_sat_stack[k] = np.maximum(0, T_avail_sat_raw).ravel()
