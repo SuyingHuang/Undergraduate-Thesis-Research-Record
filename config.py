@@ -52,6 +52,9 @@ class SystemConfig:
         self.tau = 5.0
         self.sim_frames = 4096
         self.use_uav_relay = True   # 是否启用 UAV 中继增强星地链路
+        self.channel_backend = 'legacy'  # 'spaceagent' requires an explicit scenario
+        self.spaceagent_root = None
+        self.spaceagent_scenario = None  # mapping or JSON path
 
         # --- 8. 计算与能耗 (BS & Sat) ---
         self.E_max_BS = 180.0
@@ -84,6 +87,8 @@ class SystemConfig:
         # --- 10. DNN与训练参数 (新增) ---
         self.hidden_dim = 640  # 扩展当前全局卫星竞争状态后适当增加网络容量
         self.coordinate_search_rounds = 3  # 多BS受限坐标候选搜索的最大改进轮数
+        self.coordinate_proposal_order = 'sequential'  # sequential or interleaved
+        self.upper_objective_mode = 'linear'  # linear or true_dpp
         # Coupled primal scoring; legacy is retained for controlled comparisons.
         self.resource_solver = 'coupled'
         self.completion_enum_limit = 4
