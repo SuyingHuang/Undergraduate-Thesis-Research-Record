@@ -5,6 +5,7 @@ import torch
 import torch.optim as optim
 import random
 from collections import deque
+from itertools import chain, zip_longest
 
 from core.models.dnn_model import OffloadingActor, get_input_vector, FocalLoss
 from core.optimizers.bs_optimizer import BS_Optimizer
@@ -15,7 +16,7 @@ from core.models.tcopq import (
 )
 from utils.physics_validator import validate_sat_time_constraint
 from utils.objective import objective_coefficients
-from utils.lyapunov import drift_decomposition
+from utils.lyapunov import drift_decomposition, lyapunov_drift_from_states
 from core.optimizers.coupled import node_metrics
 from core.agents.heuristic_actions import baseline_actions
 from utils.old_bs import (
@@ -145,7 +146,8 @@ class LDAAgent:
         # encountered in this frame.
         solution_cache = {}
         for _ in range(self.cfg.coordinate_search_rounds):
-            joint_candidates = self._coordinate_proposals(current_b, bs_candidates)
+            joint_candidates = self._configured_coordinate_proposals(
+                current_b, bs_candidates)
             round_best = self._evaluate_joint_candidates(
                 env, L_t, R_bs, R_sat, T_prop, l_decisions,
                 joint_candidates, solution_cache=solution_cache)
@@ -197,19 +199,58 @@ class LDAAgent:
         self._attach_debug_info(best_sol, L_t, prob_b)
         return best_sol
 
+    def _configured_coordinate_proposals(self, current_b, bs_candidates):
+        order = getattr(self.cfg, 'coordinate_proposal_order', 'sequential')
+        if order == 'sequential':
+            return self._coordinate_proposals(current_b, bs_candidates)
+        return self._coordinate_proposals(current_b, bs_candidates, order=order)
+
     @staticmethod
-    def _coordinate_proposals(current_b, bs_candidates):
-        proposals = [current_b.copy()]
-        seen = {tuple(current_b.ravel())}
-        for i, candidates in enumerate(bs_candidates):
+    def _coordinate_proposals(current_b, bs_candidates, order='sequential'):
+        """Start at the incumbent and visit each unique one-station change."""
+        def alternatives(i, candidates):
+            seen = {tuple(current_b[i].ravel())}
             for _, b_i in candidates:
                 proposal = current_b.copy()
                 proposal[i] = b_i
-                key = tuple(proposal.ravel())
+                key = tuple(proposal[i].ravel())
                 if key not in seen:
                     seen.add(key)
-                    proposals.append(proposal)
-        return proposals
+                    yield proposal
+
+        per_station = [alternatives(i, candidates)
+                       for i, candidates in enumerate(bs_candidates)]
+        if order == 'sequential':
+            replacements = chain.from_iterable(per_station)
+        elif order == 'interleaved':
+            replacements = (proposal for batch in zip_longest(*per_station)
+                            for proposal in batch if proposal is not None)
+        else:
+            raise ValueError(f'invalid coordinate_proposal_order: {order!r}')
+        return [current_b.copy(), *replacements]
+
+    def _resolve_platform_rates(self, env, workload, R_bs, R_sat, T_prop):
+        """Finalize the platform budget against this frame's actual tasks.
+
+        Callers that pass the generated reference (normal entry) see the
+        finalized budget.  Explicitly supplied rates remain untouched so
+        unit-level routing checks keep their injected links.
+        """
+        if getattr(self.cfg, 'channel_backend', 'legacy') != 'spaceagent':
+            return R_bs, R_sat, T_prop
+        env.finalize_platform_budget(workload)
+        if env.platform_rates_match(R_bs, R_sat, T_prop):
+            return env.current_platform_rates
+        return R_bs, R_sat, T_prop
+
+    @staticmethod
+    def _available_action(env, local, action, workload, R_bs, R_sat, T_prop):
+        required = (local == 0) & (workload > 0)
+        bs_ok, sat_ok = env.platform_route_feasibility(workload, R_bs, R_sat, T_prop)
+        if np.any(required & ~bs_ok & ~sat_ok):
+            raise ValueError('nonlocal task has no available offload link within frame')
+        return np.where(required & ~bs_ok, 0,
+                        np.where(required & ~sat_ok, 1, action))
 
     def _resolve_platform_rates(self, env, workload, R_bs, R_sat, T_prop):
         """Finalize the platform budget against this frame's actual tasks.
@@ -572,15 +613,17 @@ class LDAAgent:
         queue_delta_bs = l_left_bs_new - l_proc_old_bs
         queue_delta_sat = l_left_sat_new - env.current_q_sat_reduction_mat
         energy_delta_bs = e_bs_total - self.cfg.E_max_BS
+        queue_bs, queue_sat, energy_bs = env.Q_bs, env.Q_sat, env.E_BS
+        upper_paoi_enabled = getattr(self, 'upper_paoi_enabled',
+                                     self.cfg.paoi_ablation not in ('upper', 'both'))
         weights = objective_coefficients(
-            self.cfg, include_paoi=getattr(self, 'upper_paoi_enabled',
-                self.cfg.paoi_ablation not in ('upper', 'both')))
+            self.cfg, include_paoi=upper_paoi_enabled)
         drift_terms = drift_decomposition(
-            env.Q_bs, env.Q_sat, env.E_BS,
+            queue_bs, queue_sat, energy_bs,
             queue_delta_bs, queue_delta_sat, energy_delta_bs,
         )
         normalized_drift_terms = drift_decomposition(
-            env.Q_bs, env.Q_sat, env.E_BS,
+            queue_bs, queue_sat, energy_bs,
             queue_delta_bs, queue_delta_sat, energy_delta_bs,
             queue_weight=weights['queue'], energy_weight=weights['energy'],
         )
@@ -591,7 +634,18 @@ class LDAAgent:
         weighted_q = weights['queue'] * term_q
         weighted_p = weights['paoi'] * term_p
         weighted_e = weights['energy'] * term_e_bs
-        G1 = weighted_q + weighted_p + weighted_e
+        g1_linear = weighted_q + weighted_p + weighted_e
+        queue_bs_after = np.maximum(0.0, queue_bs + queue_delta_bs)
+        queue_sat_after = np.maximum(0.0, queue_sat + queue_delta_sat)
+        energy_bs_after = np.maximum(0.0, energy_bs + energy_delta_bs)
+        true_dpp = lyapunov_drift_from_states(
+            queue_bs, queue_sat, energy_bs,
+            queue_bs_after, queue_sat_after, energy_bs_after,
+            queue_weight=weights['queue'], energy_weight=weights['energy'],
+        ) + weighted_p
+        objective_mode = getattr(self.cfg, 'upper_objective_mode', 'linear')
+        if objective_mode not in ('linear', 'true_dpp'):
+            raise ValueError(f'invalid upper_objective_mode: {objective_mode!r}')
 
         drift_bound_quadratic = drift_terms['quadratic']
 
@@ -617,6 +671,10 @@ class LDAAgent:
             'lyapunov_drift_upper_bound': drift_terms['upper_bound'],
             'normalized_drift_bound_quadratic': normalized_drift_terms['quadratic'],
             'normalized_lyapunov_drift_upper_bound': normalized_drift_terms['upper_bound'],
+            'G1_linear': g1_linear,
+            'true_dpp': true_dpp,
+            'upper_objective_mode': objective_mode,
+            'upper_paoi_enabled': upper_paoi_enabled,
             'objective_terms': {
                 'queue_raw': float(term_q), 'paoi_raw': float(term_p),
                 'energy_raw': float(term_e_bs),
@@ -631,7 +689,7 @@ class LDAAgent:
             'old_bs_ages': old_bs_ages,
         }
 
-        return G1, details
+        return (true_dpp if objective_mode == 'true_dpp' else g1_linear), details
 
     def _update_delta_t(self):
         """基于loss趋势自适应调整探索窗口 delta_t"""

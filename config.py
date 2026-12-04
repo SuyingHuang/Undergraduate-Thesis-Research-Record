@@ -87,6 +87,8 @@ class SystemConfig:
         # --- 10. DNN与训练参数 (新增) ---
         self.hidden_dim = 640  # 扩展当前全局卫星竞争状态后适当增加网络容量
         self.coordinate_search_rounds = 3  # 多BS受限坐标候选搜索的最大改进轮数
+        self.coordinate_proposal_order = 'sequential'  # sequential or interleaved
+        self.upper_objective_mode = 'linear'  # linear or true_dpp
         # Coupled primal scoring; legacy is retained for controlled comparisons.
         self.resource_solver = 'coupled'
         self.completion_enum_limit = 4

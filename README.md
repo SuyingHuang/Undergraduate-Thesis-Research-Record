@@ -11,7 +11,8 @@
 [`docs/METRIC_DEFINITION.md`](docs/METRIC_DEFINITION.md)。该决定只修正解释口径，
 不改变现有目标函数和实验代码。
 
-文档导航见 [`docs/README.md`](docs/README.md)，当前阶段的审计和路线图见
+文档导航见 [`docs/README.md`](docs/README.md)，实验设计与结果索引见
+[`analysis/README.md`](analysis/README.md)，当前阶段的审计和路线图见
 [`PROJECT_REVIEW_AND_ROADMAP.md`](PROJECT_REVIEW_AND_ROADMAP.md)。
 
 ## 环境与入口

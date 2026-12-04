@@ -90,6 +90,11 @@ class LegacyLEO_Optimizer:
         def solve_capacity_dual(nu):
             mu_low = 0.0
             mu_high = max(float(mu_high_calc), 1e-18)
+            # One valid task is always capacity-feasible because the piecewise
+            # selector clips it to f_max. Reproduce all 60 feasible-side
+            # halvings, including their nonzero final dual, in one evaluation.
+            if np.count_nonzero((L_t > 1e-6) & (T_avail > 1e-6)) <= 1:
+                return frequencies_at(nu, np.ldexp(mu_high, -60))
             f_high = frequencies_at(nu, mu_high)
             for _ in range(80):
                 if np.sum(f_high) <= f_max:
@@ -106,6 +111,8 @@ class LegacyLEO_Optimizer:
             # digits to avoid mistaking the feasible side for all-zero.
             for _ in range(60):
                 mu = (mu_low + mu_high) / 2.0
+                if mu == mu_low or mu == mu_high:
+                    break
                 f_temp = frequencies_at(nu, mu)
                 if np.sum(f_temp) > f_max:
                     mu_low = mu
@@ -147,6 +154,8 @@ class LegacyLEO_Optimizer:
         f_final = f_high.copy()
         for _ in range(30):
             nu = max((nu_low + nu_high) / 2.0, nu_floor)
+            if nu == nu_low or nu == nu_high:
+                break
             f_inner = solve_capacity_dual(nu)
             if energy_of(f_inner) > E_max:
                 nu_low = nu
@@ -205,6 +214,11 @@ class LegacyLEO_Optimizer:
         def solve_capacity_dual(nu):
             mu_low = 0.0
             mu_high = max(float(mu_high_calc), 1e-18)
+            # One valid task is always capacity-feasible because the piecewise
+            # selector clips it to f_max. Reproduce all 60 feasible-side
+            # halvings, including their nonzero final dual, in one evaluation.
+            if np.count_nonzero((L_t > 1e-6) & (T_avail > 1e-6)) <= 1:
+                return frequencies_at(nu, np.ldexp(mu_high, -60))
             f_high = frequencies_at(nu, mu_high)
             for _ in range(80):
                 if np.sum(f_high) <= f_max:
@@ -218,6 +232,8 @@ class LegacyLEO_Optimizer:
             f_inner = f_high.copy()
             for _ in range(60):
                 mu = (mu_low + mu_high) / 2.0
+                if mu == mu_low or mu == mu_high:
+                    break
                 f_temp = frequencies_at(nu, mu)
                 if np.sum(f_temp) > f_max:
                     mu_low = mu
@@ -257,6 +273,8 @@ class LegacyLEO_Optimizer:
         f_final = f_high.copy()
         for _ in range(30):
             nu = max((nu_low + nu_high) / 2.0, nu_floor)
+            if nu == nu_low or nu == nu_high:
+                break
             f_inner = solve_capacity_dual(nu)
 
             if energy_of(f_inner) > E_max:
@@ -329,6 +347,13 @@ class LegacyLEO_Optimizer:
         def solve_capacity_duals(nu):
             mu_low = np.zeros(K)
             mu_high = np.maximum(mu_hi.copy(), 1e-18)
+            # As above, each row with at most one valid task is feasible at
+            # every capacity dual. Avoid the loop when this holds for all rows.
+            valid_counts = np.sum(
+                (L_flat.reshape(K, N) > 1e-6)
+                & (t_av.reshape(K, N) > 1e-6), axis=1)
+            if np.all(valid_counts <= 1):
+                return frequencies_at(nu, np.ldexp(mu_high, -60))
             f_high = frequencies_at(nu, mu_high)
             for _ in range(80):
                 sum_f = np.bincount(cand_idx, weights=f_high, minlength=K)
@@ -344,6 +369,8 @@ class LegacyLEO_Optimizer:
             f_inner = f_high.copy()
             for _ in range(60):
                 mu = (mu_low + mu_high) / 2.0
+                if np.all((mu == mu_low) | (mu == mu_high)):
+                    break
                 f_temp = frequencies_at(nu, mu)
                 sum_f = np.bincount(cand_idx, weights=f_temp, minlength=K)
                 exceed = sum_f > f_max
@@ -371,15 +398,22 @@ class LegacyLEO_Optimizer:
         energy_feasible = energy_of(f_energy_free) <= energy_limit
         if np.all(energy_feasible):
             return f_energy_free.reshape(K, N)
-        if np.any(energy_feasible):
-            f_result = f_energy_free.reshape(K, N).copy()
-            active = ~energy_feasible
-            # Keep this recursion inside the legacy implementation.  Calling
-            # self here dispatches to the coupled subclass and applies primal
-            # recovery while we are still constructing legacy warm starts.
-            f_result[active] = LegacyLEO_Optimizer.optimize_multi_candidate(
-                self, L_stack[active], Q_all, T_avail_stack[active])
-            return f_result
+        # Compact the already known active rows without repeating nu_floor.
+        # The closures below use these compact arrays for the remaining solve.
+        active = ~energy_feasible
+        f_result = f_energy_free.reshape(K, N).copy()
+        L_flat = L_flat.reshape(K, N)[active].ravel()
+        Q_flat = Q_flat.reshape(K, N)[active].ravel()
+        t_av = t_av.reshape(K, N)[active].ravel()
+        mask = mask.reshape(K, N)[active].ravel()
+        f_th = f_th.reshape(K, N)[active].ravel()
+        d_A = d_A.reshape(K, N)[active].ravel()
+        a_base = a_base.reshape(K, N)[active].ravel()
+        num_B = num_B.reshape(K, N)[active].ravel()
+        nu_hi = nu_hi[active]
+        mu_hi = mu_hi[active]
+        K = int(np.count_nonzero(active))
+        cand_idx = np.repeat(np.arange(K), N)
 
         # ---- 先对每个候选独立括定 nu，再进行外层二分 ----
         nu_low = np.zeros(K)
@@ -398,13 +432,16 @@ class LegacyLEO_Optimizer:
         f_final = f_high.copy()
         for _ in range(30):
             nu = np.maximum((nu_low + nu_high) / 2.0, nu_floor)
+            if np.all((nu == nu_low) | (nu == nu_high)):
+                break
             f_inner = solve_capacity_duals(nu)
             exceed = energy_of(f_inner) > E_max
             nu_low = np.where(exceed, nu, nu_low)
             nu_high = np.where(~exceed, nu, nu_high)
             f_final = np.where(exceed[cand_idx], f_final, f_inner)
 
-        return f_final.reshape(K, N)
+        f_result[active] = f_final.reshape(K, N)
+        return f_result
 
 
 class LEO_Optimizer(LegacyLEO_Optimizer):
