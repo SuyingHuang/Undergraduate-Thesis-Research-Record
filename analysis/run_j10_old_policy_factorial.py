@@ -31,6 +31,7 @@ SOURCES = [
     ROOT / 'config.py',
     ROOT / 'main.py',
     ROOT / 'run_sweeps.py',
+    ROOT / 'analysis' / 'sweep_statistics.py',
     ROOT / 'analysis' / 'run_j10_old_policy_factorial.py',
 ]
 SOURCES += sorted((ROOT / 'core').rglob('*.py'))

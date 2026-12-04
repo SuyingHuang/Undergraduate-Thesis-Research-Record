@@ -1,3 +1,7 @@
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
 import numpy as np
 from core.channels.bs_channel import BSChannel
 from core.channels.satellite_channel import SatelliteChannel
@@ -30,6 +34,15 @@ class SAGINEnvironment:
         self.current_h_sq = None
         self.current_snr_ue_leo = None
 
+        # 平台后端的帧预算。参考预算先由无工作量的生成接口给出，真实
+        # L_t 到达后只落实一次；复读同一帧不会重复记账。
+        self.current_platform_bs_delay = None
+        self.current_platform_relay = None
+        self._platform_base = None
+        self._platform_reference_power = None
+        self._platform_reference_rates = None
+        self._platform_budget_workload = None
+
         # 记录天空中所有正在飞离的“旧卫星”的剩余任务量
         # 列表中存储的是形状为 (I, J) 的 numpy 矩阵，确保每个用户的积压被精准追踪
         self.sat_ledger = []
@@ -39,6 +52,11 @@ class SAGINEnvironment:
         self.current_q_sat_reduction_mat = np.zeros((cfg.I, cfg.J))
         self._sat_frame_plan = None
 
+        self._space_adapter = None
+        if getattr(cfg, 'channel_backend', 'legacy') == 'spaceagent':
+            self._init_spaceagent()
+        elif getattr(cfg, 'channel_backend', 'legacy') != 'legacy':
+            raise ValueError('unknown channel backend')
         self.reset()
 
     @property
@@ -89,6 +107,16 @@ class SAGINEnvironment:
             'E_sat_total': [], 'E_sat_node_max': [], 'active_sat_count': []
         }
         self.frame_count = 0
+        self.current_platform_frame = None
+        self.current_platform_rates = None
+        self.current_platform_bs_delay = None
+        self.current_platform_relay = None
+        self._platform_base = None
+        self._platform_reference_power = None
+        self._platform_reference_rates = None
+        self._platform_budget_workload = None
+        if getattr(self, '_space_adapter', None) is not None:
+            self.history['platform_frames'] = []
 
         # 🚨【关键修复：清空飞行账本】🚨
         # 严防上一局积压在天上的残余卫星变成“幽灵”带入新一局
@@ -154,8 +182,248 @@ class SAGINEnvironment:
         self.current_e_sat_old = self._sat_frame_plan['energy_total']
         return self._sat_frame_plan
 
+    def _init_spaceagent(self):
+        from spaceagentenv import SpaceEnvironment
+        from core.channels.spaceagent_frame import (
+            LdaRadioConfig, SpaceAgentFrameAdapter, register_static_nodes)
+
+        cfg = self.cfg
+        if not cfg.spaceagent_root or not cfg.spaceagent_scenario:
+            raise ValueError('spaceagent_root and spaceagent_scenario are required')
+        scenario = cfg.spaceagent_scenario
+        if isinstance(scenario, (str, Path)):
+            scenario = json.loads(Path(scenario).read_text(encoding='utf-8'))
+        cells = scenario['cells']
+        if not isinstance(cells, dict) or len(cells) != cfg.I or any(
+                len(users) != cfg.J for users in cells.values()):
+            raise ValueError('scenario must specify I ordered cells with J users each')
+        users = [user for group in cells.values() for user in group]
+        if len(set(users)) != len(users):
+            raise ValueError('scenario users must be unique')
+        start = datetime.fromisoformat(scenario['timestamp'].replace('Z', '+00:00'))
+        if start.tzinfo is None or start.utcoffset() != timedelta(0):
+            raise ValueError('scenario timestamp must be UTC')
+        self._space_scenario, self._space_start = scenario, start
+        platform = SpaceEnvironment(Path(cfg.spaceagent_root))
+        register_static_nodes(platform, scenario.get('nodes', []))
+        self._space_adapter = SpaceAgentFrameAdapter(
+            platform, LdaRadioConfig.from_system_config(cfg), relay_tx_power_w=1.0,
+            minimum_elevation_deg=scenario.get('minimum_elevation_deg', 10.0),
+            minimum_snr_db=scenario.get('minimum_snr_db', 0.0))
+
+    def _platform_task_fits(self, workload, rate, delay):
+        """Whether each task reaches its node by tau with a real link budget."""
+        duration = np.divide(
+            workload, rate, out=np.full_like(workload, np.inf, dtype=float),
+            where=rate > 0)
+        return (workload <= 0) | ((rate > 0) & (duration + delay <= self.cfg.tau))
+
+    def _platform_relay_rates(self, relay, workload=None):
+        """Derive per-user satellite rates from one real uav_leo budget."""
+        cfg = self.cfg
+        base = self._platform_base
+        relay_snr = (10 ** (relay['snr_db'] / 10)
+                     if relay['communication_available'] else 0.0)
+        cooperative = self.uavr_channel.calculate_cooperative_diversity_rate(
+            base['direct_snr'], base['first_snr'], relay_snr,
+            cfg.B_sat / (cfg.I * cfg.J))
+        # Fixed user time division (1/(I*J) each) and two half-duplex phases.
+        # Platform capacities are already per-user bounds, so the second hop
+        # and the first-hop bottleneck are enforced after those shares.
+        hop_limit = np.minimum(base['first'], relay['capacity_bps']) / 2
+        cooperative = np.minimum(cooperative, hop_limit) / (cfg.I * cfg.J)
+        relay_delay = base['first_delay'] + relay['propagation_delay_s']
+        combined_delay = np.where(
+            base['direct_snr'] > 0,
+            np.maximum(base['direct_delay'], relay_delay), relay_delay)
+        use_relay = ((base['first_snr'] > 0) & (relay_snr > 0)
+                     & (cooperative > base['direct']))
+        if workload is not None:
+            relay_ok = self._platform_task_fits(workload, cooperative, combined_delay)
+            direct_ok = self._platform_task_fits(
+                workload, base['direct'], base['direct_delay'])
+            use_relay &= relay_ok | ~direct_ok
+        sat = np.where(use_relay, cooperative, base['direct'])
+        prop = np.where(use_relay, combined_delay, base['direct_delay'])
+        return sat, prop, use_relay
+
+    def _apply_platform_relay(self, power, relay, rates):
+        sat, prop, use_relay = rates
+        frame = self.current_platform_frame
+        frame['links'][-1] = relay
+        frame['scenario']['relay_tx_power_w'] = power
+        frame['decision'] = {
+            'relay_power_w': power,
+            'relay_used': use_relay.tolist(),
+            'R_bs_bps': self._platform_base['bs'].tolist(),
+            'R_sat_bps': sat.tolist(),
+            'propagation_s': prop.tolist(),
+        }
+        self.current_uavr_power = power
+        self.current_platform_relay = use_relay
+        self.current_platform_rates = (self._platform_base['bs'], sat, prop)
+
+    def _record_platform_rates_history(self):
+        bs, sat, _ = self.current_platform_rates
+        for key, value in (('R_bs_max', np.max(bs)), ('R_bs_min', np.min(bs)),
+                           ('R_sat_max', np.max(sat)),
+                           ('R_sat_min', np.min(sat))):
+            self.history[key].append(value)
+
+    def _update_platform_rates_history(self):
+        if not self.history['R_sat_max']:
+            return
+        bs, sat, _ = self.current_platform_rates
+        self.history['R_bs_max'][-1] = np.max(bs)
+        self.history['R_bs_min'][-1] = np.min(bs)
+        self.history['R_sat_max'][-1] = np.max(sat)
+        self.history['R_sat_min'][-1] = np.min(sat)
+
+    def _platform_workload_needs_high_power(self, workload, sat, prop):
+        """Only raise relay power when no other route can carry the task."""
+        base = self._platform_base
+        local_ok = workload <= (self.cfg.f_max_UE * self.cfg.tau
+                                / self.cfg.phi)
+        bs_ok = self._platform_task_fits(
+            workload, base['bs'], base['bs_delay'])
+        direct_ok = self._platform_task_fits(
+            workload, base['direct'], base['direct_delay'])
+        sat_ok = self._platform_task_fits(workload, sat, prop)
+        critical = (workload > 0) & ~(local_ok | bs_ok | direct_ok)
+        return bool(np.any(critical & ~sat_ok))
+
+    def platform_rates_match(self, R_bs, R_sat, T_prop):
+        """True when the caller passed the generated reference/final budget."""
+        passed = (np.asarray(R_bs), np.asarray(R_sat), np.asarray(T_prop))
+        for candidate in (self.current_platform_rates,
+                          self._platform_reference_rates):
+            if candidate is not None and all(
+                    np.array_equal(np.asarray(a), np.asarray(b))
+                    for a, b in zip(candidate, passed)):
+                return True
+        return False
+
+    def platform_bs_transmission_time(self, workload, rate):
+        """UE->BS arrival time: L/R plus this frame's per-user propagation.
+
+        Legacy channels keep the historical transmission-only semantics
+        because ``current_platform_bs_delay`` is only set by the platform
+        adapter.
+        """
+        duration = np.divide(
+            workload, rate, out=np.zeros_like(
+                np.asarray(workload, dtype=float)), where=rate > 0)
+        if self.current_platform_bs_delay is not None:
+            duration = duration + self.current_platform_bs_delay
+        return duration
+
+    def finalize_platform_budget(self, L_t):
+        """Apply this frame's actual workload to the relay power budget once."""
+        if getattr(self, '_space_adapter', None) is None:
+            return self.current_platform_rates
+        if self.current_platform_frame is None or self.current_platform_rates is None:
+            self._generate_platform_frame()
+        workload = np.asarray(L_t, dtype=float)
+        if workload.shape != (self.cfg.I, self.cfg.J):
+            raise ValueError('workload shape does not match platform frame')
+        if (self._platform_budget_workload is not None
+                and np.array_equal(self._platform_budget_workload, workload)):
+            return tuple(value.copy() for value in self.current_platform_rates)
+
+        power = self._platform_reference_power
+        frame, scenario = self.current_platform_frame, self._space_scenario
+        relay = frame['links'][-1]
+        if power != self.current_uavr_power:
+            relay = self._space_adapter.evaluate_link(
+                'uav_leo', scenario['relay_uav_id'], scenario['satellite_id'],
+                frame['timestamp'], relay_tx_power_w=power)
+        rates = self._platform_relay_rates(relay, workload)
+        sat, prop, _ = rates
+        high_power = float(self.uavr_opt.p_max_w)
+        if 0 < power < high_power and self._platform_workload_needs_high_power(
+                workload, sat, prop):
+            power = high_power
+            relay = self._space_adapter.evaluate_link(
+                'uav_leo', scenario['relay_uav_id'], scenario['satellite_id'],
+                frame['timestamp'], relay_tx_power_w=power)
+            rates = self._platform_relay_rates(relay, workload)
+        self._apply_platform_relay(power, relay, rates)
+        self._update_platform_rates_history()
+        self._platform_budget_workload = workload.copy()
+        return tuple(value.copy() for value in self.current_platform_rates)
+
+    def _generate_platform_frame(self):
+        if self.current_platform_frame is not None:
+            return tuple(value.copy() for value in self.current_platform_rates)
+        cfg, scenario = self.cfg, self._space_scenario
+        timestamp = self._space_start + timedelta(seconds=self.frame_count * cfg.tau)
+        frame = self._space_adapter.evaluate_frame(
+            timestamp, scenario['cells'], scenario['satellite_id'],
+            scenario['relay_uav_id'], relay_tx_power_w=self.uavr_opt.p_max_w)
+        shape = (cfg.I, cfg.J)
+        indices = {user: (i, j) for i, users in enumerate(scenario['cells'].values())
+                   for j, user in enumerate(users)}
+        records = {kind: np.empty(shape, dtype=object)
+                   for kind in ('ue_bs', 'ue_leo', 'ue_uav')}
+        for link in frame['links']:
+            if link['kind'] == 'uav_leo':
+                relay = link
+            else:
+                records[link['kind']][indices[link['source']['id']]] = link
+
+        def values(kind, field):
+            return np.array([[records[kind][i, j][field] for j in range(cfg.J)]
+                             for i in range(cfg.I)], dtype=float)
+
+        def snr(kind):
+            return np.array([[10 ** (r['snr_db'] / 10) if r['communication_available']
+                              else 0.0 for r in row] for row in records[kind]])
+
+        bs = values('ue_bs', 'capacity_bps')
+        direct = values('ue_leo', 'capacity_bps')
+        direct_snr, first_snr = snr('ue_leo'), snr('ue_uav')
+        relay_snr = (10 ** (relay['snr_db'] / 10)
+                     if relay['communication_available'] else 0.0)
+        power = 0.0
+        if cfg.use_uav_relay and relay_snr > 0 and np.any(first_snr > 0):
+            noise = 10 ** ((relay['noise_power_dbm'] - 30) / 10)
+            power = float(self.uavr_opt.optimize_power(
+                cfg.L_mean, cfg.tau - float(np.mean(values('ue_leo', 'propagation_delay_s'))),
+                cfg.B_sat / (cfg.I * cfg.J), float(np.mean(direct_snr)),
+                float(np.mean(first_snr)),
+                relay_snr * noise / self.uavr_opt.p_max_w, noise))
+        relay = self._space_adapter.evaluate_link(
+            'uav_leo', scenario['relay_uav_id'], scenario['satellite_id'],
+            timestamp, relay_tx_power_w=power)
+        if power > 0 and not relay['communication_available']:
+            # The maximum-power budget already passed the platform gate.
+            power = self.uavr_opt.p_max_w
+            relay = self._space_adapter.evaluate_link(
+                'uav_leo', scenario['relay_uav_id'], scenario['satellite_id'],
+                timestamp, relay_tx_power_w=power)
+        frame['reference_relay_link'] = frame['links'][-1]
+        self._platform_base = {
+            'bs': bs, 'direct': direct,
+            'direct_snr': direct_snr, 'first_snr': first_snr,
+            'first': values('ue_uav', 'capacity_bps'),
+            'bs_delay': values('ue_bs', 'propagation_delay_s'),
+            'direct_delay': values('ue_leo', 'propagation_delay_s'),
+            'first_delay': values('ue_uav', 'propagation_delay_s'),
+        }
+        self.current_platform_bs_delay = self._platform_base['bs_delay']
+        self._platform_reference_power = power
+        self._platform_budget_workload = None
+        self.current_platform_frame = frame
+        self._apply_platform_relay(power, relay, self._platform_relay_rates(relay))
+        self._platform_reference_rates = tuple(
+            value.copy() for value in self.current_platform_rates)
+        self._record_platform_rates_history()
+        return tuple(value.copy() for value in self.current_platform_rates)
+
     def generate_channel_states(self):
         """生成本帧的信道状态"""
+        if getattr(self, '_space_adapter', None) is not None:
+            return self._generate_platform_frame()
         I, J = self.cfg.I, self.cfg.J
         d_bs = np.random.uniform(self.cfg.d_min, self.cfg.d_max, (I, J))
         R_bs = self.bs_channel.calculate_uplink_rate(d_bs)
@@ -226,7 +494,22 @@ class SAGINEnvironment:
 
         return R_bs, R_sat, T_prop
 
+    def platform_route_feasibility(self, workload, bs, sat, prop):
+        return (self._platform_task_fits(workload, bs, self.current_platform_bs_delay),
+                self._platform_task_fits(workload, sat, prop))
+
     def step(self, action, L_t):
+        if getattr(self, '_space_adapter', None) is not None:
+            if self.current_platform_frame is None:
+                raise RuntimeError('generate platform frame before step')
+            self.finalize_platform_budget(L_t)
+            bs, sat, prop = self.current_platform_rates
+            bs_ok, sat_ok = self.platform_route_feasibility(L_t, bs, sat, prop)
+            invalid = ((action['l'] == 0) & (L_t > 0) &
+                       (((action['b'] == 1) & ~bs_ok) |
+                        ((action['b'] == 0) & ~sat_ok)))
+            if np.any(invalid):
+                raise ValueError('action uses an unavailable platform link')
         self.frame_count += 1
         sat_plan = self.prepare_frame()
         q_bs_before = self.Q_bs.copy()
@@ -253,7 +536,22 @@ class SAGINEnvironment:
         # ==========================================================
         L_to_sat = np.where(mask_sat, L_t, 0.0)
 
-        if self.cfg.use_uav_relay:
+        if getattr(self, '_space_adapter', None) is not None:
+            actual_R_sat = self.current_platform_rates[1]
+            actual_T_tran_sat = np.divide(
+                L_to_sat, actual_R_sat, out=np.zeros_like(L_to_sat, dtype=float),
+                where=mask_sat & (actual_R_sat > 0))
+            uavr_energy = self.current_uavr_power * np.sum(
+                np.where(self.current_platform_relay,
+                         actual_T_tran_sat / (2 * self.cfg.I * self.cfg.J), 0.0))
+            self.current_platform_frame['decision']['relay_energy_j'] = float(uavr_energy)
+            self.current_platform_frame['decision']['satellite_selected'] = mask_sat.tolist()
+            self.current_platform_frame['decision']['satellite_transmission_s'] = actual_T_tran_sat.tolist()
+            self.history['platform_frames'].append(self.current_platform_frame)
+            self.current_platform_frame = None
+            self.current_platform_rates = None
+            self._platform_budget_workload = None
+        elif self.cfg.use_uav_relay:
             # 用存储的最优UAV功率和信道样本计算实际传输速率
             bw_hz = self.cfg.bw_per_user_sat
             actual_R_sat = self.uavr_channel.calculate_enhanced_sat_rate(

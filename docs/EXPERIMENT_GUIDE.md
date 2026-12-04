@@ -140,3 +140,25 @@ pilot 后检查最新 `results/sweep/<run>/manifest.json` 和日志，至少确�
 - 判定一次运行的可比性时，至少核对 manifest 的 `git_commit`、`runtime.thread_env`、
   `runtime.dnn_device_request` 与 `runtime.cuda_health`；
 - 任何正式图表均应记录提交号、配置、种子、统计窗口、误差条和单位。
+
+## 7. 冻结静态诊断复跑
+
+[静态诊断脚本](../analysis/run_solver_static_diagnostics.py) 使用冻结的搜索消融归档作为
+`--reference`。预检使用归档中的一个种子、一个负载和一帧，写入与参考树互不包含的
+新目录。下面两处路径需按本机归档填写。
+
+```bash
+python -B -m analysis.run_solver_static_diagnostics \
+  --reference /path/to/frozen-search-ablation/run \
+  --output /path/to/new-static-smoke \
+  --seed 101 --load high --frames 1 --device cpu
+```
+
+完整复跑省略 `--seed`、`--load`、`--frames`，另选新目录及明确的设备。沿用
+4/8/16 次唯一评价和 50/150/300 ms 时间窗。缓存命中不重复计入，新评价的兜底
+计入预算。核对 `manifest.json` 中的 `formal_240_complete`、设备、参考摘要与
+归档匹配数。完整冻结口径应有 960 条预算 8 对照、零不匹配，以及
+`oracle_table.jsonl` 中的 15,360 行。
+
+该静态协议使用 legacy 无线链路与共同帧首状态。平台 4096 帧基线和已暂停的
+闭环目标审计采用各自的协议与归档。[研究交接简报](HANDOFF_20261203.md)

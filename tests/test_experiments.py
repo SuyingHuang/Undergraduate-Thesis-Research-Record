@@ -337,5 +337,166 @@ class ExperimentTests(unittest.TestCase):
             Agent.return_value.train.assert_not_called()
 
 
+class PairedPlatformTests(unittest.TestCase):
+    def test_calibration_seed_selection(self):
+        from collect_calibration import platform_calibration_seeds
+        available = [42, 123, 456, 789, 1024]
+        self.assertEqual(platform_calibration_seeds(available, None, None), available)
+        self.assertEqual(platform_calibration_seeds(available, 2, None), [42, 123])
+        self.assertEqual(platform_calibration_seeds(available, None, '1024,42'), [1024, 42])
+        for count, explicit in [(0, None), (6, None), (None, '142'), (None, '42,42')]:
+            with self.subTest(count=count, explicit=explicit), self.assertRaises(ValueError):
+                platform_calibration_seeds(available, count, explicit)
+
+    def test_view_keeps_empty_window_missing_and_rejects_incomplete(self):
+        from run_sweeps import platform_view
+        frame = {'decision': {'relay_used': [[True]], 'satellite_selected': [[True]], 'satellite_transmission_s': [[1.]]}}
+        history = {'Cost': [1., 3.], 'Q_total': [2., 4.],
+                   'energy_actual_by_bs': [[5.], [7.]], 'uavr_energy': [0., 2.],
+                   'decision_counts_by_bs': [[[0, 0, 1]], [[1, 0, 0]]],
+                   'platform_frames': [frame, frame]}
+        self.assertEqual(platform_view(history, [False, False])['weighted_delay_penalty'], None)
+        self.assertEqual(platform_view(history, [True, True])['frames'], 2)
+        self.assertEqual(platform_view(history, [True, True])['weighted_delay_penalty'], 2.)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            platform_view(history, [True])
+
+    @patch('run_sweeps.platform_config')
+    def test_calibration_binding_and_smoke_restrictions(self, platform_config):
+        from run_sweeps import write_platform_calibration, load_platform_calibration
+        binding = {'backend': 'spaceagent', 'scene_sha256': 'scene', 'snapshot': 'snapshot'}
+        protocol = {'frames': 4096, 'calibration': {'frames': 200, 'seeds': [42]}}
+        platform_config.return_value = (protocol, None, binding)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'calibration.json'
+            for bad in ({}, dict(binding, scene_sha256='bad')):
+                with self.assertRaisesRegex(ValueError, 'binding'):
+                    write_platform_calibration(path, bad, [1., 2., 3.], 8, [42], True, protocol, 'protocol')
+                self.assertFalse(path.exists())
+            with self.assertRaisesRegex(ValueError, 'protocol'):
+                write_platform_calibration(path, binding, [1., 2., 3.], 8, [42], True, {}, 'protocol')
+            self.assertFalse(path.exists())
+            write_platform_calibration(path, binding, [1., 2., 3.], 8, [42], True, protocol, 'protocol')
+            original = path.read_bytes()
+            self.assertEqual(load_platform_calibration(path, binding, protocol, True)['scales']['E_ref'], 3.)
+            with self.assertRaisesRegex(ValueError, 'smoke'):
+                load_platform_calibration(path, binding, protocol)
+            with self.assertRaisesRegex(ValueError, 'binding'):
+                load_platform_calibration(path, dict(binding, snapshot='bad'), protocol, True)
+            with self.assertRaises(FileExistsError):
+                write_platform_calibration(path, binding, [1., 2., 3.], 8, [42], True, protocol, 'protocol')
+            with self.assertRaises(ValueError):
+                write_platform_calibration(path, {}, [1., 2., 3.], 8, [42], True, protocol, 'protocol')
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_full_workloads_are_frozen_before_prefix(self):
+        from run_sweeps import platform_workloads
+        protocol = {'frames': 4096, 'I': 3, 'J': 10, 'seeds': [42],
+                    'calibration': {'seeds': [42, 1024]},
+                    'workload_mean_bits': 12e6, 'workload_std_bits': 3e6,
+                    'workload_hashes': {'42': '7587adefc7d2c6db7a0a909cac3014f7814a4c91c25327783583648f54e4c937'}}
+        full = platform_workloads(protocol, 42)
+        self.assertEqual(_scenario_hash(full[:8]), 'cbe3929d8466a086e8d5c61da7729d3924ab14a21380fdf9878cadcc09f900dd')
+        self.assertEqual(full[0, 0, 0], 13490142.459033698)
+        protocol['workload_hashes']['42'] = 'bad'
+        with self.assertRaisesRegex(ValueError, 'hash'):
+            platform_workloads(protocol, 42)
+        with self.assertRaisesRegex(ValueError, 'seed'):
+            platform_workloads(protocol, 1024)
+
+    def test_calibration_actual_policy_workloads(self):
+        from run_sweeps import platform_workloads
+        protocol = {'frames': 4096, 'I': 3, 'J': 10, 'seeds': [42, 123],
+                    'calibration': {'seeds': [42, 123, 1024]},
+                    'workload_mean_bits': 12e6, 'workload_std_bits': 3e6,
+                    'workload_hashes': {
+                        '42': '7587adefc7d2c6db7a0a909cac3014f7814a4c91c25327783583648f54e4c937',
+                        '123': 'b860f9fee5acebaab2686c7807c9a379232adb859f4cc8baea725fcafbc9aadb'}}
+        expected = {42: 'cbe3929d8466a086e8d5c61da7729d3924ab14a21380fdf9878cadcc09f900dd',
+                    123: '3a47174450b8ae2b51e8b6f5f199fca583fa868c734ad40ab3f65ce7aecd9ed4',
+                    1024: 'e6aa2824804887aad44e63cee557f78d042352881b0d5f75501f5ff5ba315d84'}
+        for seed, digest in expected.items():
+            with self.subTest(seed=seed), patch('collect_calibration.SAGINEnvironment') as Env, \
+                 patch('collect_calibration.LDAAgent') as Agent:
+                Env.return_value.generate_channel_states.side_effect = lambda: (np.random.random(), 1, 1)
+                Agent.return_value.select_action.return_value = {}
+                workloads = platform_workloads(protocol, seed, calibration=True)
+                run_single_seed(8, seed, verbose=False, workloads=workloads)
+                actual = np.stack([call.args[1] for call in Agent.return_value.select_action.call_args_list])
+                self.assertEqual(_scenario_hash(actual), digest)
+                Agent.return_value.train.assert_not_called()
+
+    @patch('run_sweeps.platform_config')
+    def test_calibration_rejects_invalid_fields(self, platform_config):
+        from run_sweeps import write_platform_calibration, load_platform_calibration
+        protocol = {'frames': 4096, 'calibration': {'frames': 200, 'seeds': [42]}}
+        platform_config.return_value = (protocol, None, {})
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'cal.json'
+            write_platform_calibration(path, {}, [1., 2., 3.], 8, [42], True, protocol, 'protocol')
+            original = json.loads(path.read_text())
+            for field, value in [('frames', True), ('frames', 0), ('seeds', []),
+                                 ('seeds', [True]), ('seeds', [42, 42]),
+                                 ('method', None), ('training', True), ('smoke', 1),
+                                 ('scales', {'Q_ref': True, 'PAoI_ref': 2., 'E_ref': 3.}),
+                                 ('scales', {'Q_ref': 1., 'PAoI_ref': 2.})]:
+                with self.subTest(field=field, value=value):
+                    bad = dict(original, **{field: value})
+                    path.write_text(json.dumps(bad))
+                    with self.assertRaises(ValueError):
+                        load_platform_calibration(path, {}, protocol, True)
+            with self.assertRaises(ValueError):
+                write_platform_calibration(Path(temp) / 'bad', {}, [True, 2., 3.], 8, [42], True, protocol, 'protocol')
+
+    def test_platform_runner_pairs_prefix_and_loads_scales(self):
+        from types import SimpleNamespace
+        from run_sweeps import run_platform_baseline
+        cfg = SystemConfig()
+        protocol = {'frames': 4, 'seeds': [42], 'calibration': {'frames': 200, 'seeds': [42]}, 'pass_window': {'reference_power_w': 10.}}
+        workload = np.arange(120., dtype=float).reshape(4, 3, 10)
+        cfg.channel_backend = 'spaceagent'
+        calls = []
+        def simulate(config, agent, name, preset_L, seed, policy_seed):
+            calls.append((name, config.Q_ref, seed, policy_seed, preset_L.copy()))
+            frame = lambda t: {'reference_relay_link': {'communication_available': False, 'timestamp': f'2026-09-29T12:30:{t:02d}Z', 'tx_power_w': 10.},
+                     'decision': {'relay_used': [[False]], 'satellite_selected': [[False]], 'satellite_transmission_s': [[0.]]}}
+            history = {'Cost': [1., 2.], 'Q_total': [2., 3.], 'energy_actual_by_bs': [[1.], [1.]],
+                       'uavr_energy': [0., 0.], 'decision_counts_by_bs': [[[1, 0, 0]], [[1, 0, 0]]],
+                       'platform_frames': [frame(0), frame(5)]}
+            return SimpleNamespace(history=history), None
+        with tempfile.TemporaryDirectory() as temp:
+            cal = Path(temp) / 'cal.json'
+            cal.write_text('{}')
+            scene = Path(temp) / 'scene.json'
+            scene.write_text(json.dumps({'timestamp': '2026-09-29T12:30:00Z'}))
+            cfg.spaceagent_scenario = str(scene)
+            with patch('run_sweeps.platform_config', return_value=(protocol, cfg, {})), \
+                 patch('run_sweeps.load_platform_calibration', return_value={'scales': {'Q_ref': 7., 'PAoI_ref': 8., 'E_ref': 9.}}), \
+                 patch('run_sweeps.platform_workloads', return_value=workload), \
+                 patch('run_sweeps.platform_pass_mask', return_value=np.zeros(4, dtype=np.uint8)), \
+                 patch('run_sweeps.run_simulation', side_effect=simulate), \
+                 patch('run_sweeps._cuda_health_check', return_value={}):
+                result = run_platform_baseline('protocol', str(cal), str(Path(temp) / 'out'), 2, [42], True)
+            self.assertEqual([c[0] for c in calls], ['LDA', 'COB', 'MTD'])
+            for _, scale, seed, policy_seed, prefix in calls:
+                self.assertEqual((scale, seed, policy_seed), (7., 42, 42))
+                np.testing.assert_array_equal(prefix, workload[:2])
+            self.assertEqual(len(result['paired_differences']), 6)
+            self.assertIsNone(result['runs'][0]['views']['pass_window']['queue_bits_per_user'])
+
+    def test_frozen_platform_reference_mask(self):
+        import os
+        if not os.environ.get('SPACEAGENT_ROOT'):
+            self.skipTest('SPACEAGENT_ROOT is not set')
+        from run_sweeps import platform_config, platform_pass_mask
+        protocol_path = Path(__file__).resolve().parents[1] / 'tmp/lda-rf-continuous-c033dc292190/protocol.json'
+        protocol, cfg, _ = platform_config(protocol_path)
+        mask = platform_pass_mask(cfg, protocol)
+        self.assertEqual(np.flatnonzero(mask).tolist(), list(range(34, 108)))
+        protocol['pass_window']['mask_sha256_uint8'] = 'bad'
+        with self.assertRaisesRegex(ValueError, 'mask mismatch'):
+            platform_pass_mask(cfg, protocol)
+
+
 if __name__ == '__main__':
     unittest.main()
