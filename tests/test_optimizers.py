@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 from core.optimizers.bs_optimizer import BS_Optimizer
-from core.optimizers.leo_optimizer import LEO_Optimizer
+from core.optimizers.leo_optimizer import LEO_Optimizer, LegacyLEO_Optimizer
 from core.optimizers.uavr_optimizer import UAVRelayOptimizer
 from tests.helpers import small_config
 from tests.helpers import bookkeeping_fixture
@@ -193,6 +193,43 @@ class OptimizerTests(unittest.TestCase):
             ))
         self.assertLess(energies[0], 0.1 * cfg.E_max_Sat)
         self.assertGreater(energies[1], 0.9 * cfg.E_max_Sat)
+
+    def test_leo_sparse_single_task_preserves_frozen_dual_results(self):
+        # Frozen legacy vector results cover partial/completed energy branches,
+        # an inactive constraint, and the completed flat PAoI ablation.
+        cases = ((0.01, 0.0, 62996052.47399415),
+                 (0.01, 1.0, 62996052.48365748),
+                 (0.1, 0.0, 135720880.815257),
+                 (1.0, 1.0, 292401773.75882304),
+                 (8.63999136, 1.0, 599999799.8898306),
+                 (8.64, 1.0, 600000000.0),
+                 (8.64000864, 1.0, 600000299.8861688),
+                 (15.0, 0.0, 600000000.0),
+                 (15.0, 1.0, 790569414.3557862),
+                 (1e6, 1.0, 2000000000.0))
+        L = np.array([0.0, 24e6, 0.0])
+        Q = np.array([0.0, 100e6, 0.0])
+        T = np.array([0.0, 4.0, 0.0])
+        for energy, paoi_enabled, expected in cases:
+            with self.subTest(energy=energy, paoi=paoi_enabled):
+                cfg = SystemConfig()
+                cfg.E_max_Sat = energy
+                optimizer = LegacyLEO_Optimizer(cfg)
+                optimizer.paoi_weight *= paoi_enabled
+                scalar = optimizer.optimize(L, Q, T)
+                vector = optimizer.optimize_vectorized(L, Q, T)
+                batch = optimizer.optimize_multi_candidate(
+                    np.stack((np.zeros_like(L), L, L)), Q,
+                    np.stack((T, T, np.zeros_like(T))))
+                np.testing.assert_allclose(vector, [0, expected, 0],
+                                           rtol=1e-10, atol=1e-6)
+                np.testing.assert_allclose(scalar, vector, rtol=1e-8, atol=1e-6)
+                np.testing.assert_allclose(batch[1], vector, rtol=1e-8, atol=1e-6)
+                np.testing.assert_array_equal(batch[[0, 2]], np.zeros((2, 3)))
+                processed = np.minimum(L, vector * T / cfg.phi)
+                self.assertLessEqual(vector.sum(), cfg.f_max_Sat)
+                self.assertLessEqual(np.sum(cfg.kappa2 * cfg.phi * vector**2
+                                            * processed), energy * (1 + 1e-10))
 
     def test_leo_inactive_energy_multiuser_stays_within_oracle_tolerance(self):
         cfg = SystemConfig()

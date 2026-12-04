@@ -273,91 +273,103 @@ class LegacyBS_Optimizer:
         return f_final
 
     def optimize_multi_candidate(self, L_stack, Q_all, E_per_bs, T_tran_stack, T_left_per_bs):
-        """
-        一次性求解 K 个候选的全部 BS 频率分配。
-        K×I 组 lambda 独立搜索，每轮处理 K×N 用户。
-
-        :param L_stack:       (K, N)
-        :param Q_all:        (N,)  所有候选共享的 BS 积压
-        :param E_per_bs:     (I,)  共享的能量队列
-        :param T_tran_stack: (K, N)
-        :param T_left_per_bs:(I,)  共享的残留时间
-        :return: f_stack (K, N)
-        """
+        """Solve each candidate and station with the legacy resource dual."""
         K, N = L_stack.shape
-        I, J = self.cfg.I, self.cfg.J
-        phi, kappa1, tau = self.cfg.phi, self.cfg.kappa1, self.cfg.tau
-        f_max, K_p, w = self.cfg.f_max_BS, self.paoi_weight, self.cfg.w
+        J = self.cfg.J
+        station = np.tile(np.arange(self.cfg.I), K)
+        frequencies, duals = self._solve_candidate_groups(
+            L_stack.reshape(-1, J), Q_all.reshape(-1, J)[station],
+            E_per_bs[station], T_tran_stack.reshape(-1, J),
+            T_left_per_bs[station])
+        self._last_lambda = float(np.mean(duals)) if duals.size else float('nan')
+        return frequencies.reshape(K, N)
 
-        # 组: g = k*I + i, 共 K*I 组, 每组 J 个用户
-        bs_per_user = np.repeat(np.arange(I), J)                              # (N,)
-        group_idx = (np.arange(K)[:, None] * I + bs_per_user[None, :]).ravel()  # (K*N,)
+    def _solve_candidate_groups(self, load, queue, energy, transmission, old_time):
+        """Run independent legacy station solves for the supplied group rows."""
+        groups, users = load.shape
+        phi, kappa, tau = self.cfg.phi, self.cfg.kappa1, self.cfg.tau
+        capacity, paoi = self.cfg.f_max_BS, self.paoi_weight
+        minimum_dual = 1e-20
+        energy_dual = np.maximum(energy * self.energy_weight, 1e-12)[:, None]
+        energy_dual = np.broadcast_to(energy_dual, load.shape)
+        available = tau - np.maximum(transmission, old_time[:, None])
+        active_load = load > 1e-6
+        can_compute = active_load & (available > 1e-6)
+        threshold = divide_where(phi * load, available, can_compute)
+        coefficient_a = np.where(active_load, 2.0 * energy_dual * kappa * phi * load, 0.0)
+        coefficient_d = np.where(active_load, -paoi * phi * load, 0.0)
+        benefit = self.queue_weight * queue / phi + paoi * self.cfg.w / capacity
+        partial_denominator = 3.0 * energy_dual * kappa
+        partial_value = np.where(active_load, benefit, 0.0) / partial_denominator
+        low = np.zeros(groups)
+        high = np.maximum((benefit * tau).max(axis=1).astype(float) * 1.01, 1e-18)
+        result = np.zeros_like(load, dtype=float)
 
-        E_safe_per_bs = np.maximum(E_per_bs * self.energy_weight, 1e-12)
-        E_safe_flat = np.tile(E_safe_per_bs[bs_per_user], K)                   # (K*N,)
-        M_scalar = K_p * w / f_max
+        def group_data(rows):
+            return tuple(values[rows].ravel() for values in (
+                load, queue, available, active_load, can_compute, threshold,
+                coefficient_a, coefficient_d, partial_value,
+                partial_denominator * available, energy_dual))
 
-        # Lambda 上界 per (candidate, BS) group
-        lam_limits = (self.queue_weight * np.tile(Q_all, K) / phi + M_scalar) * tau
-        lam_high = np.array([max(float(np.max(lam_limits[group_idx == g])) * 1.01, 1e-18)
-                             if np.any(group_idx == g) else 1e-18
-                             for g in range(K * I)])
-        lam_low = np.zeros(K * I)
-        # ---- 预计算 ----
-        L_flat = L_stack.ravel()
-        Q_flat = np.tile(Q_all, K)
-        T_left_flat = np.tile(T_left_per_bs[bs_per_user], K)
-        t_avail = tau - np.maximum(T_tran_stack.ravel(), T_left_flat)
-        mask = L_flat > 1e-6
-        f_th = divide_where(phi * L_flat, t_avail, mask & (t_avail > 1e-6))
-        d_A = np.where(mask, -K_p * phi * L_flat, 0.0)
-        num_B = np.where(mask, self.queue_weight * Q_flat / phi + M_scalar, 0.0)
-        base_B = 3.0 * E_safe_flat * kappa1
-        a_factor = 2.0 * E_safe_flat * kappa1 * phi * L_flat
+        def frequencies_at(duals, data):
+            (work, backlog, time, active, feasible, f_threshold, a, d,
+             value, denominator, e) = data
+            lam = np.repeat(duals, users)
+            f_a = solve_cubic_newton_vectorized(a, lam, d, self.cfg.newton_iter)
+            partial = value - divide_where(lam, denominator, feasible)
+            f_b = np.zeros_like(lam)
+            positive = active & (partial > 0)
+            f_b[positive] = np.sqrt(partial[positive])
+            return select_piecewise_frequency(
+                work, backlog, time, f_a, f_b, f_threshold, lam, e,
+                self.cfg, self.queue_weight, paoi, kappa, capacity)
 
-        def frequencies_at(lam):
-            lam_u = lam[group_idx]                                             # (K*N,)
-            a_A = np.where(mask, a_factor, 0.0)
-            f_A = solve_cubic_newton_vectorized(a_A, lam_u, d_A, self.cfg.newton_iter)
-            term_lam = divide_where(lam_u, base_B * t_avail, mask & (t_avail > 1e-6))
-            val = num_B / base_B - term_lam
-            f_B = np.zeros(K * N)
-            ok = mask & (val > 0.0)
-            if np.any(ok):
-                f_B[ok] = np.sqrt(val[ok])
-            f_temp = select_piecewise_frequency(
-                L_flat, Q_flat, t_avail, f_A, f_B, f_th,
-                lam_u, E_safe_flat, self.cfg,
-                self.queue_weight, K_p, kappa1, f_max
-            )
-            return f_temp
+        # With at most one computable task every trial is feasible. Reproduce
+        # the last of the legacy 60 halvings, including the dual floor.
+        active_counts = np.count_nonzero(can_compute, axis=1)
+        sparse = np.flatnonzero(active_counts <= 1)
+        high[sparse] = np.maximum(np.ldexp(high[sparse], -60), minimum_dual)
+        single = np.flatnonzero(active_counts == 1)
+        if single.size:
+            result[single] = frequencies_at(high[single], group_data(single)).reshape(-1, users)
+        rows = np.flatnonzero(active_counts > 1)
+        if not rows.size:
+            return result, (low + high) / 2.0
 
-        f_high = frequencies_at(lam_high)
+        data = group_data(rows)
+        row_of_user = np.repeat(np.arange(len(rows)), users)
+        f_high = frequencies_at(high[rows], data)
         for _ in range(80):
-            sum_f = np.bincount(group_idx, weights=f_high, minlength=K * I)
-            exceed = sum_f > f_max
-            if not np.any(exceed):
+            excess = np.bincount(row_of_user, weights=f_high, minlength=len(rows)) > capacity
+            if not np.any(excess):
                 break
-            lam_low = np.where(exceed, lam_high, lam_low)
-            lam_high = np.where(exceed, lam_high * 2.0, lam_high)
-            f_high = frequencies_at(lam_high)
+            failed_rows = rows[excess]
+            low[failed_rows] = high[failed_rows]
+            high[failed_rows] *= 2.0
+            f_high = frequencies_at(high[rows], data)
         else:
             raise RuntimeError("Failed to bracket feasible candidate BS resource duals")
 
-        f_final = f_high.copy()
-
-        # ---- 统一二分 ----
+        result[rows] = f_high.reshape(-1, users)
         for _ in range(60):
-            lam = np.maximum((lam_low + lam_high) / 2.0, 1e-20)               # (K*I,)
-            f_temp = frequencies_at(lam)
-            sum_f = np.bincount(group_idx, weights=f_temp, minlength=K * I)
-            exceed = sum_f > f_max
-            lam_low = np.where(exceed, lam, lam_low)
-            lam_high = np.where(~exceed, lam, lam_high)
-            f_final = np.where(exceed[group_idx], f_final, f_temp)
-
-        self._last_lambda = float(np.mean((lam_low + lam_high) / 2))
-        return f_final.reshape(K, N)
+            midpoint = np.maximum((low[rows] + high[rows]) / 2.0, minimum_dual)
+            unresolved = (midpoint != low[rows]) & (midpoint != high[rows])
+            if not np.any(unresolved):
+                break
+            if not np.all(unresolved):
+                # These groups are at a fixed point of the old update. All
+                # other groups still receive the same trials in the same order.
+                rows = rows[unresolved]
+                midpoint = midpoint[unresolved]
+                data = group_data(rows)
+                row_of_user = np.repeat(np.arange(len(rows)), users)
+            f = frequencies_at(midpoint, data)
+            excess = np.bincount(row_of_user, weights=f, minlength=len(rows)) > capacity
+            low[rows[excess]] = midpoint[excess]
+            feasible = ~excess
+            high[rows[feasible]] = midpoint[feasible]
+            result[rows[feasible]] = f.reshape(-1, users)[feasible]
+        return result, (low + high) / 2.0
 
 
 class BS_Optimizer(LegacyBS_Optimizer):
@@ -373,7 +385,7 @@ class BS_Optimizer(LegacyBS_Optimizer):
         from collections import OrderedDict
         if not hasattr(self, '_primal_cache'):
             self._primal_cache = OrderedDict()
-        self._primal_cache[key] = result.copy()
+        self._primal_cache[key] = (result.copy(), self._last_lambda)
         if len(self._primal_cache) > 512:
             self._primal_cache.popitem(last=False)
 
@@ -386,7 +398,7 @@ class BS_Optimizer(LegacyBS_Optimizer):
         key = self._cache_key(
             L_t, Q_t, E_t, T_tran, T_left_prev, old_left=old_left)
         if hasattr(self, '_primal_cache') and key in self._primal_cache:
-            return self._primal_cache[key].copy()
+            return self._primal_cache[key][0].copy()
         seed = super().optimize_vectorized(L_t, Q_t, E_t, T_tran, T_left_prev)
         # With no PAoI term there is no completion discontinuity.  The legacy
         # KKT solve already minimizes the same convex queue-plus-energy
@@ -431,49 +443,74 @@ class BS_Optimizer(LegacyBS_Optimizer):
         if self.cfg.resource_solver == 'legacy':
             return super().optimize_multi_candidate(L_stack, Q_all, E_per_bs, T_tran_stack, T_left_per_bs)
 
-        # Compute every legacy warm start in one vectorized dual solve.  The
-        # previous implementation discarded the existing batched path and
-        # repeated its 60-step bisection for every candidate and BS.
         from core.optimizers.coupled import recover_primal
         from utils.old_bs import old_bs_service
-        seeds = super().optimize_multi_candidate(
-            L_stack, Q_all, E_per_bs, T_tran_stack, T_left_per_bs)
-        if self.paoi_weight == 0:
-            return seeds
-        K, N = L_stack.shape
-        result = np.zeros((K, N))
-        J = self.cfg.J
 
-        for k in range(K):
-            for i in range(self.cfg.I):
-                sl = slice(i * J, (i + 1) * J)
-                L_node, Q_node = L_stack[k, sl], Q_all[sl]
-                T_node = T_tran_stack[k, sl]
-                if old_left_per_bs is None:
-                    old_processed, _, _ = old_bs_service(
-                        self.cfg, np.asarray(Q_node)[None, :],
-                        np.array([E_per_bs[i]]))
-                    old_left = max(
-                        0.0,
-                        float(np.sum(Q_node)) - float(old_processed.sum()))
+        K, N = L_stack.shape
+        I, J = self.cfg.I, self.cfg.J
+        if not K:
+            self._last_lambda = float('nan')
+            return np.zeros((K, N))
+
+        load = L_stack.reshape(-1, J)
+        transfer = T_tran_stack.reshape(-1, J)
+        queue = Q_all.reshape(I, J)
+        station = np.tile(np.arange(I), K)
+        use_primal = self.paoi_weight != 0
+        if old_left_per_bs is None and use_primal:
+            processed, _, _ = old_bs_service(self.cfg, queue, E_per_bs)
+            old_left_per_bs = np.maximum(0.0, np.sum(queue, axis=1) - np.sum(processed, axis=1))
+        elif old_left_per_bs is not None:
+            old_left_per_bs = np.maximum(0.0, old_left_per_bs)
+
+        # Read existing cache entries and coalesce identical work for each
+        # station before asking the dual solver for warm starts.
+        cache = getattr(self, '_primal_cache', {})
+        unique = {}
+        allocations, duals, pending = [], [], []
+        inverse = np.empty(len(station), dtype=np.intp)
+        for row, i in enumerate(station):
+            old_left = None if old_left_per_bs is None else old_left_per_bs[i]
+            key = self._cache_key(load[row], queue[i], E_per_bs[i], transfer[row],
+                                  T_left_per_bs[i], old_left=old_left)
+            if not use_primal:
+                # The scalar ablation uses a different summation order for
+                # its dual. Keep these batch seeds separate in the cache.
+                key = ('batch-seed', *key)
+            node_key = (i, key)
+            if node_key not in unique:
+                slot = len(allocations)
+                unique[node_key] = slot
+                cached = cache.get(key)
+                if cached is None:
+                    pending.append((slot, row, key))
+                    allocations.append(None)
+                    duals.append(None)
                 else:
-                    old_left = max(0.0, float(old_left_per_bs[i]))
-                key = self._cache_key(
-                    L_node, Q_node, E_per_bs[i], T_node,
-                    T_left_per_bs[i], old_left=old_left)
-                if hasattr(self, '_primal_cache') and key in self._primal_cache:
-                    result[k, sl] = self._primal_cache[key]
-                    continue
-                recovered = recover_primal(
-                    L_node, Q_node,
-                    self.cfg.tau - np.maximum(T_node, T_left_per_bs[i]),
-                    seeds[k, sl], self.cfg,
-                    capacity=self.cfg.f_max_BS, kappa=self.cfg.kappa1,
-                    queue_weight=self.queue_weight,
-                    paoi_weight=self.paoi_weight,
-                    energy_weight=max(
-                        0.0, E_per_bs[i] * self.energy_weight),
-                    old_left=old_left)
-                result[k, sl] = recovered
-                self._cache_result(key, recovered)
-        return result
+                    allocation, dual = cached
+                    allocations.append(allocation)
+                    duals.append(dual)
+            inverse[row] = unique[node_key]
+
+        if pending:
+            rows = np.fromiter((row for _, row, _ in pending), dtype=np.intp)
+            stations = station[rows]
+            warm_starts, warm_duals = self._solve_candidate_groups(
+                load[rows], queue[stations], E_per_bs[stations],
+                transfer[rows], T_left_per_bs[stations])
+            for (slot, row, key), i, seed, dual in zip(
+                    pending, stations, warm_starts, warm_duals):
+                result = seed
+                if use_primal:
+                    result = recover_primal(
+                        load[row], queue[i],
+                        self.cfg.tau - np.maximum(transfer[row], T_left_per_bs[i]),
+                        seed, self.cfg, capacity=self.cfg.f_max_BS, kappa=self.cfg.kappa1,
+                        queue_weight=self.queue_weight, paoi_weight=self.paoi_weight,
+                        energy_weight=max(0.0, E_per_bs[i] * self.energy_weight),
+                        old_left=old_left_per_bs[i])
+                allocations[slot], duals[slot] = result, dual
+                self._last_lambda = dual
+                self._cache_result(key, result)
+        self._last_lambda = float(np.mean(np.asarray(duals)[inverse]))
+        return np.asarray(allocations)[inverse].reshape(K, N)
