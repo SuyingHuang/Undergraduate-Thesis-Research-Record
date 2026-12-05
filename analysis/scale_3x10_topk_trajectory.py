@@ -37,7 +37,7 @@ DNN_METHODS = (TOPK_B1, TOPK_B8, TOPK_B16)
 def _best_candidate(cache):
     """Use the original score and break exact ties by row-major routing mask."""
     if not all(np.isfinite(solution['G1']) for solution in cache.values()):
-        raise RuntimeError('nonfinite true-DPP candidate score')
+        raise RuntimeError('nonfinite Top-k candidate score')
     return cache[min(cache, key=lambda mask: (float(cache[mask]['G1']), mask))]
 
 
@@ -159,7 +159,7 @@ class TopKAgent(EquivariantAAgent):
             self._forced_routes = None
 
 
-def _configured(cfg, method, frames, checkpoint, profile):
+def _configured(cfg, method, frames, checkpoint, profile, upper_objective_mode='true_dpp'):
     if method not in BUDGETS:
         raise ValueError(f'unknown Top-k policy: {method}')
     cfg = copy.deepcopy(cfg)
@@ -168,7 +168,9 @@ def _configured(cfg, method, frames, checkpoint, profile):
     if profile and cfg.channel_backend != 'legacy':
         raise ValueError('the serial profile uses the archived legacy frame prefix')
     cfg.sim_frames = frames
-    cfg.upper_objective_mode = 'true_dpp'
+    if upper_objective_mode not in ('true_dpp', 'linear'):
+        raise ValueError(f'invalid Top-k objective: {upper_objective_mode!r}')
+    cfg.upper_objective_mode = upper_objective_mode
     cfg.coordinate_proposal_order = 'interleaved'
     cfg.online_training_enabled = False
     cfg.delta_init = 0.5
@@ -188,7 +190,8 @@ def _configured(cfg, method, frames, checkpoint, profile):
 
 
 def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
-                   legacy_tape=None, checkpoint=None, k_fixed=5, profile=False, expected_hashes=None):
+                   legacy_tape=None, checkpoint=None, k_fixed=5, profile=False, expected_hashes=None,
+                   upper_objective_mode='true_dpp'):
     """Replay the immutable frame tape with scored feasibility and budget checks."""
     frames = len(workloads)
     if frames < 1:
@@ -197,7 +200,7 @@ def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
         raise ValueError('workload, pass mask, tape and expected hashes must align')
     if not isinstance(k_fixed, (int, np.integer)) or k_fixed < 0:
         raise ValueError('fixed cardinality must be a nonnegative integer')
-    cfg = _configured(cfg, method, frames, checkpoint, profile)
+    cfg = _configured(cfg, method, frames, checkpoint, profile, upper_objective_mode)
     if (cfg.channel_backend == 'spaceagent') != (pass_mask is not None):
         raise ValueError('a frozen pass mask is required for the RF arm only')
     uses_dnn = method in DNN_METHODS
@@ -272,7 +275,12 @@ def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
             score = score_replay(env, before, action)
             if any(resource['physical_violations'].values()):
                 raise RuntimeError(f'physical allocation limit exceeded: {where}: {resource}')
-            if not score_replay_accepted(score):
+            if score['upper_objective_mode'] != cfg.upper_objective_mode:
+                raise RuntimeError(f'Top-k objective mode differs from configuration: {where}')
+            if cfg.upper_objective_mode == 'linear':
+                if not np.isfinite(score['G1']) or score['active_score'] != score['G1']:
+                    raise RuntimeError(f'linear Top-k score mismatch: {where}')
+            elif not score_replay_accepted(score):
                 raise RuntimeError(f'true_dpp replay failed: {where}, error={score["true_dpp_abs_error"]}')
             q_total = env.Q_bs + env.Q_sat
             if not np.all(np.isfinite(q_total)) or not np.all(np.isfinite(env.E_BS)):

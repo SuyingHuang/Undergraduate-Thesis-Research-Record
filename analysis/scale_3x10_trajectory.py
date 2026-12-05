@@ -423,7 +423,8 @@ def _fallback_attribution(action):
     return True, name, cob is not None and cob == mtd
 
 
-def execute_trajectory(arm, seed, method, config, workloads, pass_mask=None, *, legacy_tape=None):
+def execute_trajectory(arm, seed, method, config, workloads, pass_mask=None, *,
+                       legacy_tape=None, coordinate_proposal_order=None):
     """Run a cold-start policy and return exactly one raw row per input frame."""
     cfg = copy.deepcopy(config)
     cls = _AGENT_CLASSES[method]
@@ -435,8 +436,12 @@ def execute_trajectory(arm, seed, method, config, workloads, pass_mask=None, *, 
     else:
         cfg.dnn_device = 'cpu'
     cfg.upper_objective_mode = 'true_dpp' if method in TRUE_DPP_METHODS else 'linear'
-    cfg.coordinate_proposal_order = (
-        'interleaved' if method in ('LDA_trueDPP', 'A_trueDPP_interleave_b16') else 'sequential')
+    if coordinate_proposal_order is None:
+        coordinate_proposal_order = (
+            'interleaved' if method in ('LDA_trueDPP', 'A_trueDPP_interleave_b16') else 'sequential')
+    if coordinate_proposal_order not in ('sequential', 'interleaved'):
+        raise ValueError(f'invalid coordinate proposal order: {coordinate_proposal_order!r}')
+    cfg.coordinate_proposal_order = coordinate_proposal_order
     if method in BUDGET_METHODS:
         cfg.eval_budget = 16
     if pass_mask is not None and len(pass_mask) != len(workloads):
