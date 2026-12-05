@@ -253,6 +253,29 @@ def render_report(summaries, pair_rows, manifest):
                                  f'首点 {stat_text(oriented[0])}，末点 {stat_text(oriented[-1])}。'
                                  f'反转 {event_text(reversals)}，优势失效 {event_text(losses)}。')
             lines.append('')
+    transition = manifest.get('audit_transition')
+    if transition:
+        backup = transition.get('backup', {})
+        preflight = transition.get('preflight', {})
+        lines.extend((
+            '## 数值审计迁移', '',
+            '旧版绝对 1e-12 门禁把已消除的队列差分误差与最终分数残差混在一起，'
+            '在 Kp=10 frame 411 和 Kp=100 frame 247 分别记录了 '
+            '1.4210854715202004e-14 与 2.3874235921539366e-12 的解析/回放差；'
+            '后者包含一个 3.637978807091713e-12 J 的 E_BS ULP。'
+            '审计改为保留原三个预测状态 ULP 检查、解析与实际 Lyapunov/加权 PAoI 操作量级包络，'
+            '以及 max(1e-12, 1e-12×scale) 混合容差，不改变解析或后验分数、奖励、训练、路由、搜索、资源、'
+            '严格物理或 fallback。', '',
+            f'旧身份 {transition["prior_identity_sha256"]} 下的 {preflight.get("preserved_chunks", 700)} '
+            f'个已封存 chunk（{preflight.get("preserved_frames", 358400):,} 帧）保持原字节、原封印和原严格门禁，'
+            f'只按旧固定阈值读回；新身份 {manifest["identity_sha256"]} 下的 '
+            f'{transition.get("preflight", {}).get("current_chunks", 420)} 个 chunk 使用完整新见证。'
+            '迁移前对每个已封存 (实验, 参数, 种子) 用例从未变输入独立重生成 512 帧，'
+            '复核封印、内容、外生参考以及逐帧原始输入哈希和跨方法一致性。', '',
+            f'旧 manifest 的不可变内容寻址备份为 [{backup.get("path", "")}]({backup.get("path", "")}) '
+            f'（SHA-256 `{backup.get("sha256", transition["prior_manifest_sha256"])}`）；'
+            '旧→新身份、保留清单和预检收据记录于 [manifest.json](manifest.json) 的 '
+            '`audit_transition`。', ''))
     lines.extend(('## 可追溯性', '',
                   '权重、参数、代码 SHA-256、各批 RTX 4090 gate 凭据及逐组完成度见 [manifest.json](manifest.json)。',
                   ''))

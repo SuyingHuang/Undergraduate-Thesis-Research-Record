@@ -14,7 +14,7 @@ from analysis.run_search_ablation import make_env, state_summary
 from analysis.scale_3x10_pretrained_trajectory import dnn_base_diagnostics, timed_optimizers
 from analysis.scale_3x10_trajectory import (
     AuditedAAgent, _fallback_attribution, assert_pinned_cuda, physical_metrics,
-    prepare_inputs, route_projection, score_replay,
+    prepare_inputs, route_projection, score_replay, score_replay_accepted,
 )
 from analysis.search_ablation import canonical_b, local_decisions, parameter_summary
 from core.models.dnn_model import get_input_vector
@@ -315,7 +315,7 @@ def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
             score = score_replay(env, before, action)
             if any(resource['physical_violations'].values()):
                 raise RuntimeError(f'physical allocation limit exceeded: {where}: {resource}')
-            if not (score['true_dpp_absolute_tolerance_met'] and score['true_dpp_within_roundoff']):
+            if not score_replay_accepted(score):
                 raise RuntimeError(f'true_dpp replay failed: {where}, error={score["true_dpp_abs_error"]}')
             delta_after = float(agent.delta_t)
             if (delta_before, delta_after) != (0.5, 0.5):

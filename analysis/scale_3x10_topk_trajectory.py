@@ -16,7 +16,9 @@ from analysis.scale_3x10_equivariant_trajectory import (
 )
 from analysis.scale_3x10_pretrained_trajectory import dnn_base_diagnostics, timed_optimizers
 from analysis.scale_3x10_topk_decoder import TopKDecoder
-from analysis.scale_3x10_trajectory import assert_pinned_cuda, physical_metrics, prepare_inputs, score_replay
+from analysis.scale_3x10_trajectory import (
+    assert_pinned_cuda, physical_metrics, prepare_inputs, score_replay, score_replay_accepted,
+)
 from analysis.search_ablation import local_decisions, parameter_summary
 from core.optimizers.bs_optimizer import BS_Optimizer
 from core.optimizers.leo_optimizer import LEO_Optimizer
@@ -270,7 +272,7 @@ def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
             score = score_replay(env, before, action)
             if any(resource['physical_violations'].values()):
                 raise RuntimeError(f'physical allocation limit exceeded: {where}: {resource}')
-            if not (score['true_dpp_absolute_tolerance_met'] and score['true_dpp_within_roundoff']):
+            if not score_replay_accepted(score):
                 raise RuntimeError(f'true_dpp replay failed: {where}, error={score["true_dpp_abs_error"]}')
             q_total = env.Q_bs + env.Q_sat
             if not np.all(np.isfinite(q_total)) or not np.all(np.isfinite(env.E_BS)):

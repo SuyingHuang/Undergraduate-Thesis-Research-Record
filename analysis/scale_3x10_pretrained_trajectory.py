@@ -13,7 +13,7 @@ import torch
 from analysis.run_search_ablation import make_env, state_summary
 from analysis.scale_3x10_trajectory import (
     AuditedAAgent, AuditedCAgent, _fallback_attribution, assert_pinned_cuda,
-    physical_metrics, prepare_inputs, score_replay,
+    physical_metrics, prepare_inputs, score_replay, score_replay_accepted,
 )
 from analysis.search_ablation import canonical_b, parameter_summary
 from utils.reproducibility import set_seed
@@ -188,7 +188,7 @@ def run_trajectory(arm, seed, method, cfg, workloads, pass_mask=None, *,
             score = score_replay(env, before, action)
             if any(resource['physical_violations'].values()):
                 raise RuntimeError(f'physical allocation limit exceeded: {where}')
-            if not (score['true_dpp_absolute_tolerance_met'] and score['true_dpp_within_roundoff']):
+            if not score_replay_accepted(score):
                 raise RuntimeError(f'true_dpp replay failed: {where}, error={score["true_dpp_abs_error"]}')
             after_hash = state_summary(env)['hash']
 

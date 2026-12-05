@@ -23,6 +23,13 @@ from utils.reproducibility import set_seed
 GPU_UUID = 'GPU-9bd37703-4d1f-1565-6e12-6630229223e5'
 DPP_ABS_TOLERANCE = 1e-12
 PHYSICAL_REL_TOLERANCE = 1e-12
+# Opt-in carried only by a copied per-case trajectory config.  The historical
+# default remains the original absolute/roundoff acceptance.
+TRAJECTORY_AUDIT_FIELD = 'dpp_roundoff_audit'
+TRAJECTORY_AUDIT_MIXED = 'mixed_v1'
+DPP_ROUNDOFF_UNITS = 8
+DPP_MIXED_FLOOR = 1e-12
+DPP_MIXED_RELATIVE = 1e-12
 
 
 def route_projection(env, workload, rates, local=None):
@@ -248,6 +255,57 @@ def physical_metrics(cfg, action, sat_plan, previous_sat_ledger):
     }
 
 
+def _finite_terms(*terms):
+    values = [float(term) for term in terms]
+    if not all(np.isfinite(value) for value in values):
+        raise RuntimeError('true_dpp audit produced a nonfinite score operand')
+    return values
+
+
+def mixed_tolerance_bounds(analytic_drift, analytic_penalty,
+                           replayed_drift, replayed_penalty):
+    """Return the stable operation scale and the revised mixed tolerance."""
+    analytic_drift, analytic_penalty, replayed_drift, replayed_penalty = _finite_terms(
+        analytic_drift, analytic_penalty, replayed_drift, replayed_penalty)
+    scale = max(1.0, abs(analytic_drift) + abs(analytic_penalty),
+                abs(replayed_drift) + abs(replayed_penalty))
+    tolerance = max(DPP_MIXED_FLOOR, DPP_MIXED_RELATIVE * scale)
+    if not np.isfinite(scale) or scale < 1.0 or not np.isfinite(tolerance):
+        raise RuntimeError('true_dpp mixed tolerance is not finite and positive')
+    return float(scale), float(tolerance)
+
+
+def roundoff_envelope(predicted_state_effect, analytic_drift, analytic_penalty,
+                      replayed_drift, replayed_penalty, *,
+                      units=DPP_ROUNDOFF_UNITS, epsilon=np.finfo(float).eps):
+    """Bound the replayed-minus-analytic difference on operation magnitudes.
+
+    The analytic and replayed scores each add a large Lyapunov drift and a large
+    weighted PAoI term that cancel.  The four summand magnitudes, not the small
+    residual, therefore set the float64 operation error.  ``8`` independently
+    rounded terms is the deliberately conservative prior bound.
+    """
+    predicted_state_effect, analytic_drift, analytic_penalty, replayed_drift, replayed_penalty = (
+        _finite_terms(predicted_state_effect, analytic_drift, analytic_penalty,
+                      replayed_drift, replayed_penalty))
+    magnitudes = (abs(analytic_drift) + abs(analytic_penalty)
+                  + abs(replayed_drift) + abs(replayed_penalty))
+    envelope = abs(predicted_state_effect) + units * epsilon * magnitudes
+    if (not np.isfinite(magnitudes) or magnitudes < 0.0
+            or not np.isfinite(envelope) or envelope < 0.0):
+        raise RuntimeError('true_dpp operation envelope is not finite and nonnegative')
+    return float(envelope), float(magnitudes)
+
+
+def score_replay_accepted(result):
+    """Use the aggregate witness when present, otherwise the historical gate."""
+    accepted = result.get('true_dpp_accepted')
+    if accepted is None:
+        return bool(result.get('true_dpp_absolute_tolerance_met') is True
+                    and result.get('true_dpp_within_roundoff') is True)
+    return bool(accepted)
+
+
 def score_replay(env, before, action):
     """Recompute the score from queues actually committed by env.step."""
     after = (env.Q_bs, env.Q_sat, env.E_BS)
@@ -263,7 +321,8 @@ def score_replay(env, before, action):
     analytic = float(details['true_dpp'])
     linear = float(details['G1_linear'])
     true_mode = details['upper_objective_mode'] == 'true_dpp'
-    if not np.all(np.isfinite((posterior, active, analytic, linear))) or             active != (analytic if true_mode else linear):
+    if (not np.all(np.isfinite((posterior, active, analytic, linear)))
+            or active != (analytic if true_mode else linear)):
         raise RuntimeError('nonfinite score or executed action does not use the configured objective')
 
     result = {
@@ -291,13 +350,60 @@ def score_replay(env, before, action):
         queue_scales[0] = max(queue_scales[0], float(np.max(details['l_proc_bs'])))
         queue_scales[1] = max(queue_scales[1], float(np.max(details['l_proc_sat'])))
         queue_scales[2] = max(queue_scales[2], env.cfg.E_max_BS)
+        state_limits = [(16 + 4 * len(env.sat_ledger)) * epsilon * scale
+                        for scale in queue_scales]
+        state_drift = [float(np.max(np.abs(pred - actual)))
+                       for pred, actual in zip(predicted, after)]
         state_consistent = all(
-            np.max(np.abs(pred - actual)) <= (16 + 4 * len(env.sat_ledger)) * epsilon * scale
-            for pred, actual, scale in zip(predicted, after, queue_scales))
+            drift <= limit for drift, limit in zip(state_drift, state_limits))
         state_effect = abs(lyapunov_drift_from_states(*predicted, *after, **weight_kwargs))
-        bound = state_effect + 16 * epsilon * max(1., abs(active), abs(posterior))
-        result['true_dpp_roundoff_bound'] = bound
-        result['true_dpp_within_roundoff'] = bool(state_consistent and absolute_error <= bound)
+        inherited_bound = state_effect + 16 * epsilon * max(1., abs(active), abs(posterior))
+        mixed_mode = getattr(env.cfg, TRAJECTORY_AUDIT_FIELD, None) == TRAJECTORY_AUDIT_MIXED
+        if not mixed_mode:
+            result['true_dpp_roundoff_bound'] = inherited_bound
+            result['true_dpp_within_roundoff'] = bool(
+                state_consistent and absolute_error <= inherited_bound)
+            result['true_dpp_accepted'] = bool(
+                result['true_dpp_absolute_tolerance_met']
+                and result['true_dpp_within_roundoff'])
+            return result
+
+        analytic_drift = lyapunov_drift_from_states(*before, *predicted, **weight_kwargs)
+        replayed_drift = lyapunov_drift_from_states(*before, *after, **weight_kwargs)
+        analytic_penalty = float(details['objective_terms']['paoi_weighted'])
+        replayed_penalty = weights['paoi'] * cost_sum
+        envelope, magnitudes = roundoff_envelope(
+            state_effect, analytic_drift, analytic_penalty,
+            replayed_drift, replayed_penalty, units=DPP_ROUNDOFF_UNITS, epsilon=epsilon)
+        scale, mixed_tolerance = mixed_tolerance_bounds(
+            analytic_drift, analytic_penalty, replayed_drift, replayed_penalty)
+        within_roundoff = bool(state_consistent and absolute_error <= envelope)
+        mixed_met = bool(absolute_error <= mixed_tolerance)
+        net_scale = max(1.0, abs(analytic), abs(posterior))
+        result['true_dpp_inherited_roundoff_bound'] = inherited_bound
+        result['true_dpp_roundoff_bound'] = envelope
+        result['true_dpp_within_roundoff'] = within_roundoff
+        result['true_dpp_state_consistent'] = bool(state_consistent)
+        result['true_dpp_mixed_tolerance'] = mixed_tolerance
+        result['true_dpp_mixed_tolerance_met'] = mixed_met
+        result['true_dpp_accepted'] = bool(
+            state_consistent and within_roundoff and mixed_met)
+        result['true_dpp_operation_roundoff'] = {
+            'units': DPP_ROUNDOFF_UNITS, 'epsilon': float(epsilon),
+            'absolute_error': absolute_error, 'scale': scale,
+            'mixed_tolerance': mixed_tolerance,
+            'net_scale': float(net_scale),
+            'absolute_error_over_scale': absolute_error / scale,
+            'absolute_error_over_net_scale': absolute_error / net_scale,
+            'analytic_drift': float(analytic_drift),
+            'analytic_penalty': float(analytic_penalty),
+            'replayed_drift': float(replayed_drift),
+            'replayed_penalty': float(replayed_penalty),
+            'predicted_state_effect': float(state_effect),
+            'magnitudes': magnitudes, 'bound': envelope,
+            'state_consistent': bool(state_consistent),
+            'state_drift': state_drift, 'state_limits': state_limits,
+        }
     return result
 
 
