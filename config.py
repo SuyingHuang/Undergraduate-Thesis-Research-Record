@@ -73,6 +73,10 @@ class SystemConfig:
         self.L_std = 3e6
         self.newton_iter = 10
 
+        self.objective_scaling_mode = 'legacy_empirical'
+        self.Q_ref_phys = 12e6      # Fixed physical queue reference (bits)
+        self.energy_weight_beta = 1.0
+
         # G_1 量纲均衡参考尺度：当前 coupled + legacy 配置下，固定五种子 ×
         # 200 帧未训练探索期的对数阻尼结果。完整证据见标定记录文档。
         # Q/时延使用跨种子绝对值中位数；能量项使用非零帧中位数。

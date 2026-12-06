@@ -1,14 +1,33 @@
 """Canonical coefficients and piecewise scoring shared by resource optimizers."""
 
+from math import isfinite
+
 import numpy as np
 
 
 def objective_coefficients(cfg, include_paoi=True):
     """Return coefficients for queue, PAoI and BS virtual-energy terms.
 
-    The queue implementation first divides Q by 1e5 and workload by 1e4,
-    hence its physical coefficient is 1 / (1e9 * Q_ref).
+    The legacy queue implementation first divides Q by 1e5 and workload by
+    1e4, hence its coefficient is 1 / (1e9 * Q_ref).
     """
+    mode = getattr(cfg, 'objective_scaling_mode', 'legacy_empirical')
+    if mode == 'physical':
+        for name in ('J', 'Q_ref_phys', 'E_max_BS', 'tau', 'energy_weight_beta'):
+            value = getattr(cfg, name, None)
+            try:
+                valid = isfinite(value) and value > 0
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise ValueError(f'Physical objective {name} must be finite and strictly positive')
+        return {
+            'queue': 1.0 / (cfg.J * (cfg.Q_ref_phys ** 2)),
+            'paoi': (cfg.K_p / (cfg.J * cfg.tau)) if include_paoi else 0.0,
+            'energy': cfg.energy_weight_beta / (cfg.E_max_BS ** 2),
+        }
+    if mode != 'legacy_empirical':
+        raise ValueError(f'Unknown objective scaling mode: {mode!r}')
     if cfg.Q_ref <= 0 or cfg.PAoI_ref <= 0 or cfg.E_ref <= 0:
         raise ValueError("Objective reference scales must be positive")
     return {
