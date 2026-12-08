@@ -11,10 +11,22 @@
 | [`METRIC_DEFINITION.md`](METRIC_DEFINITION.md) | 时延惩罚的精确定义与论文推荐表述 | 当前，正式实验口径 |
 | [`EXPERIMENT_GUIDE.md`](EXPERIMENT_GUIDE.md) | 测试、标定、pilot、正式 sweep、后台状态 | 当前，运行入口 |
 | [`CALIBRATION_20260913.md`](CALIBRATION_20260913.md) | 当前目标参考尺度的命令、样本和结果 | 当前，正式实验依据 |
-| [`FORMAL_READINESS_20260913.md`](FORMAL_READINESS_20260913.md) | 测试、smoke、pilot 与正式启动判断 | 当前，**阻塞记录**（GPU 硬件故障） |
+| [`FORMAL_READINESS_20260913.md`](FORMAL_READINESS_20260913.md) | 测试、smoke、pilot 与正式启动判断 | 历史记录（2026-09-13 GPU 0 故障，已通过单卡 UUID 门禁隔离解除阻塞） |
 | [`../PROJECT_REVIEW_AND_ROADMAP.md`](../PROJECT_REVIEW_AND_ROADMAP.md) | 项目审计、证据边界和后续路线 | 当前 |
-| [`HANDOFF_20261203.md`](HANDOFF_20261203.md) | 研究目标、冻结基线、实验进度和验收清单 | 2026-12-03 交接快照 |
+| [`HANDOFF_20261203.md`](HANDOFF_20261203.md) | 研究目标、冻结基线、实验进度和验收清单 | 历史快照（2026-12-03 交接） |
 | [`old_bs_cross_frame_theory.md`](old_bs_cross_frame_theory.md) | 旧 BS 任务跨帧调度的理论边界 | 当前参考 |
+
+## 最新正式基线（Path B 物理无量纲归一化 · 2026-12）
+
+- 当前正式提交基准为 `2d7d015`，包含 M1 Step 1 `64aaa3b`、M1 Step 2 `deffad4`、M2 `140ba9a` 和 M3 `2d7d015`。
+- 正式实验固定使用单张 RTX 4090，设备 UUID 为 `GPU-9bd37703-4d1f-1565-6e12-6630229223e5`。
+
+| 阶段 | 运行入口 | 五种子正式报告 |
+| --- | --- | --- |
+| M1 Step 1 · V 帕累托摸底 | [`analysis/run_v2_physical_v_sweep.py`](../analysis/run_v2_physical_v_sweep.py) | [报告目录](../results/v2_physical_scaling_20261205/step1_v_pareto_sweep_5seed/) · [report.md](../results/v2_physical_scaling_20261205/step1_v_pareto_sweep_5seed/report.md) |
+| M1 Step 2 · 统一基准与帕累托消融 | [`analysis/run_v2_physical_step2_benchmark.py`](../analysis/run_v2_physical_step2_benchmark.py) | [报告目录](../results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/) · [report.md](../results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/report.md) |
+| M2 · 算法升级与公平消融 | [`analysis/run_v2_milestone2_upgrade.py`](../analysis/run_v2_milestone2_upgrade.py) | [report.md](../results/v2_physical_scaling_20261205/milestone2_algo_upgrade_5seed/report.md) |
+| M3 · 非对称、潮汐与 RF 泛化 | [`analysis/run_v2_milestone3_realistic.py`](../analysis/run_v2_milestone3_realistic.py) | [report.md](../results/v2_physical_scaling_20261205/milestone3_realistic_5seed/report.md) |
 
 ## 实验记录
 

@@ -1,5 +1,9 @@
 # 空天地一体化网络资源调度（LDA）
 
+**最新研究进展与报告入口**
+
+Path B 物理无量纲归一化的正式提交基准、运行入口和五种子报告集中在此。 [文档导航](docs/README.md) · [M1 Step 1 帕累托摸底](results/v2_physical_scaling_20261205/step1_v_pareto_sweep_5seed/report.md) · [M1 Step 2 统一基准](results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/report.md) · [M2 算法升级与公平消融](results/v2_physical_scaling_20261205/milestone2_algo_upgrade_5seed/report.md) · [M3 非对称、潮汐与 RF 泛化](results/v2_physical_scaling_20261205/milestone3_realistic_5seed/report.md)
+
 本仓库提供 LDA、LDA2 消融变体及 COB/MTD 基线的仿真代码。
 
 当前版本完成了工程清理、共享卫星状态扩展、物理记账修正和回归测试。它是后续重新标定与正式实验的代码基线；论文正文、实验数据和答辩材料不随代码提交。
