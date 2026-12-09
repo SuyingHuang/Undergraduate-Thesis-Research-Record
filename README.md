@@ -174,9 +174,9 @@ PAoI；同时给出了固定能量份额的容量下界、能量余量上界和�
 
 阶段 A 的 48 次预注册运行已完成；25%/50%/75% 分别通过 8/12、10/12、
 12/12 次严格筛选，因此冻结 75% 进入未见环境确认。完整结果与边界说明见
-[`analysis/20260911_old_bs_generalization_results.md`](analysis/20260911_old_bs_generalization_results.md)，
+[`analysis/archive_202609/20260911_old_bs_generalization_results.md`](analysis/archive_202609/20260911_old_bs_generalization_results.md)，
 阶段 B 方案见
-[`analysis/old_bs_generalization_phase_b_preregistration.md`](analysis/old_bs_generalization_phase_b_preregistration.md)。
+[`analysis/archive_202609/old_bs_generalization_phase_b_preregistration.md`](analysis/archive_202609/old_bs_generalization_phase_b_preregistration.md)。
 
 阶段 B 可由 `analysis/run_old_bs_pipeline.py` 自动编排。控制器会先补齐 2048 帧
 筛选、校验固定设计和全部 60 组 JSON/NPZ 产物，再检查 30 个 `budgeted-75%`
@@ -206,28 +206,28 @@ python analysis/run_old_bs_pipeline.py \
 预注册规则停止且未启动 4096 帧。75% 相对 legacy 仍在三个负载的全部环境级
 比较中降低 PAoI 代理、队列和 BS 能耗，故保留为机制基线，但不设为正式默认
 策略。完整结果与下一步边界见
-[`analysis/20260912_old_bs_phase_b_results.md`](analysis/20260912_old_bs_phase_b_results.md)。
+[`analysis/archive_202609/20260912_old_bs_phase_b_results.md`](analysis/archive_202609/20260912_old_bs_phase_b_results.md)。
 
 下一代实验策略 `old_bs_policy='joint_dpp'` 会对每个卸载候选联合搜索旧任务
 聚合频率并重新求解新任务频率，使新旧任务通过同一个虚拟能量队列价格竞争。
 当前实现采用包含边界、解析驻点和时间转折点的有限频率集合，是可证伪的数值
 近似，不声称连续域全局最优，也尚未成为默认策略。验证顺序、冻结种子和停止
 规则见
-[`analysis/joint_dpp_preregistration.md`](analysis/joint_dpp_preregistration.md)。
+[`analysis/archive_202609/joint_dpp_preregistration.md`](analysis/archive_202609/joint_dpp_preregistration.md)。
 C0 的 9/9 次运行及缓存后性能复核已通过；结果见
-[`analysis/20260912_joint_dpp_c0_results.md`](analysis/20260912_joint_dpp_c0_results.md)。
+[`analysis/archive_202609/20260912_joint_dpp_c0_results.md`](analysis/archive_202609/20260912_joint_dpp_c0_results.md)。
 C1 的 36/36 次运行也已完成。当前 joint 相对 legacy 在低、中负载改善三个连续
 指标，但在高负载 PAoI 基本持平，且在三个负载下都劣于 75% 机制基线；因此不
 启动当前版本的 C2。完整负结果和后续 witness 方案见
-[`analysis/20260912_joint_dpp_c1_results.md`](analysis/20260912_joint_dpp_c1_results.md)。
+[`analysis/archive_202609/20260912_joint_dpp_c1_results.md`](analysis/archive_202609/20260912_joint_dpp_c1_results.md)。
 后续 witness 版本只加入阶段 A 已冻结的 75% 解析频率，使联合搜索覆盖现有机制
 基线；它使用新种子重新筛查，方案见
-[`analysis/joint_dpp_witness_preregistration.md`](analysis/joint_dpp_witness_preregistration.md)。
+[`analysis/archive_202609/joint_dpp_witness_preregistration.md`](analysis/archive_202609/joint_dpp_witness_preregistration.md)。
 W1 的 36/36 次新种子运行已经完成。joint-w75 在 6/6 个“负载 × 环境”配对中
 都同时劣化 PAoI 代理、物理队列和 BS 能耗，未满足预注册的效果必要条件；因此
 不启动 2048 帧确认，也不再增加 witness、网格点或事后容差，终止当前联合搜索
 路线。完整结果见
-[`analysis/20260912_joint_dpp_witness_w1_results.md`](analysis/20260912_joint_dpp_witness_w1_results.md)。
+[`analysis/archive_202609/20260912_joint_dpp_witness_w1_results.md`](analysis/archive_202609/20260912_joint_dpp_witness_w1_results.md)。
 
 网络为 LayerNorm + 两个等宽残差块。扩展输入后默认隐藏维度由 512 增至 640。回放采用均匀 `random.sample`，不是优先经验回放；只对实际进入卸载决策的用户计算监督损失，本地执行用户的无意义 `b` 位不参与训练。默认回放容量 1024、batch 64、训练间隔 5；至少积累 256 条经验才训练。
 
@@ -246,7 +246,7 @@ W1 的 36/36 次新种子运行已经完成。joint-w75 在 6/6 个“负载 × 
 
 每次扫描输出到新的时间戳目录 logs/sweep 和 results/sweep，包含配置、代码提交号、运行环境、任务序列哈希、逐种子指标、日志和图表。每算法/种子独立初始化；同一参数/种子共用任务序列并重置信道 RNG。
 
-manifest 的 `runtime` 记录设备与线程环境（`dnn_device_request`、`cuda_health`、`thread_env` 与逐 worker 的 torch 线程数），它们是数值环境的一部分：同一提交、同一环境种子，换设备或换线程设置都不保证相同数字。受控 A/B 显示 COB/MTD 跨设备逐帧完全一致，而学习算法会因决策翻转产生分歧，详见 [`analysis/20260913_device_sensitivity_summary.md`](analysis/20260913_device_sensitivity_summary.md)。**同一次比较内不得混用 CPU 与 GPU 运行。**
+manifest 的 `runtime` 记录设备与线程环境（`dnn_device_request`、`cuda_health`、`thread_env` 与逐 worker 的 torch 线程数），它们是数值环境的一部分：同一提交、同一环境种子，换设备或换线程设置都不保证相同数字。受控 A/B 显示 COB/MTD 跨设备逐帧完全一致，而学习算法会因决策翻转产生分歧，详见 [`analysis/archive_202609/20260913_device_sensitivity_summary.md`](analysis/archive_202609/20260913_device_sensitivity_summary.md)。**同一次比较内不得混用 CPU 与 GPU 运行。**
 
 - 默认 --view fixed_half：所有算法统一取后半段，保留全部成功种子；失败保持缺失，不填补、不因收敛慢剔除种子。
 - --view raw：历史自适应窗口，保留全部成功种子。
