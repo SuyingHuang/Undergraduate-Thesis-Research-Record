@@ -27,6 +27,7 @@
 | M1 Step 2 · 统一基准与帕累托消融 | [`analysis/run_v2_physical_step2_benchmark.py`](../analysis/run_v2_physical_step2_benchmark.py) | [报告目录](../results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/) · [report.md](../results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/report.md) |
 | M2 · 算法升级与公平消融 | [`analysis/run_v2_milestone2_upgrade.py`](../analysis/run_v2_milestone2_upgrade.py) | [report.md](../results/v2_physical_scaling_20261205/milestone2_algo_upgrade_5seed/report.md) |
 | M3 · 非对称、潮汐与 RF 泛化 | [`analysis/run_v2_milestone3_realistic.py`](../analysis/run_v2_milestone3_realistic.py) | [report.md](../results/v2_physical_scaling_20261205/milestone3_realistic_5seed/report.md) |
+| 导师反馈 · 三项最小补实验 | [`analysis/run_v2_advisor_followup.py`](../analysis/run_v2_advisor_followup.py) | [report.md](../results/v2_physical_scaling_20261205/advisor_followup_minimal_5seed/report.md) |
 
 ## 实验记录
 
