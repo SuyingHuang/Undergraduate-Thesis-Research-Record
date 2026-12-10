@@ -1,0 +1,3 @@
+scenario,frames,action_masks_equal,complete_actions_equal,after_state_hash_equal,weight_sha_equal,physical_violations,raw_limit_excess_frames,heuristic_fallbacks,solver_fallbacks,online_updates,delay_penalty_s_per_task,archive_delay_penalty_s_per_task,delta_delay_penalty_s_per_task,total_backlog_mbit,archive_total_backlog_mbit,delta_total_backlog_mbit,bs_energy_j_per_station_frame,archive_bs_energy_j_per_station_frame,delta_bs_energy_j_per_station_frame
+legacy,512,512,512,512,512,0,0,0,0,57,2.933013003417795,2.933013003417795,0.0,10.92603597318378,10.92603597318378,0.0,79.38558654500117,79.38558654500117,0.0
+S1,512,512,512,512,512,0,0,0,25,57,4.363933445713171,4.363933445713171,0.0,70.38601427126497,70.38601427126497,0.0,129.71007259734526,129.71007259734526,0.0
