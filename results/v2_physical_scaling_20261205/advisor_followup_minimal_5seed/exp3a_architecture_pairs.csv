@@ -1,0 +1,25 @@
+window,comparison,metric,mean,ci_low,ci_high,wins,ties,losses
+full512,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,delay_s,-0.3367057026058083,-0.5717185536211609,-0.10169285159045571,5,0,0
+full512,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,backlog_mbit,-11.857793310768834,-19.16456774489451,-4.55101887664316,5,0,0
+full512,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,bs_energy_j,-22.511201766761225,-38.384592912283196,-6.637810621239256,5,0,0
+full512,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,delay_s,-0.4718832487908943,-0.7254832677625627,-0.218283229819226,5,0,0
+full512,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,backlog_mbit,-14.513725259911277,-22.19090061540701,-6.836549904415547,5,0,0
+full512,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,bs_energy_j,-34.20939358827831,-51.828871957711385,-16.58991521884523,5,0,0
+full512,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,delay_s,0.11276769964333182,-0.314212573940919,0.5397479732275826,1,0,4
+full512,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,backlog_mbit,-0.1274500295445641,-13.393977092504072,13.139077033414944,4,0,1
+full512,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,bs_energy_j,16.122201697775452,-13.290046184353098,45.534449579904006,1,0,4
+full512,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,delay_s,-0.022409846541754243,-0.14199074770939388,0.09717105462588538,3,0,2
+full512,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,backlog_mbit,-2.7833819786870064,-6.438772618020531,0.8720086606465185,4,0,1
+full512,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,bs_energy_j,4.42400987625837,-4.159646871390797,13.007666623907536,1,0,4
+second_half,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,delay_s,-0.5831764764567047,-0.8506556740620921,-0.31569727885131726,5,0,0
+second_half,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,backlog_mbit,-19.92477744342908,-28.575891800520512,-11.273663086337645,5,0,0
+second_half,LocalEquiv_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16,bs_energy_j,-38.48079674477603,-56.77069247215134,-20.190901017400723,5,0,0
+second_half,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,delay_s,-0.65463250573306,-0.8370006959288521,-0.4722643155372679,5,0,0
+second_half,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,backlog_mbit,-20.177212028999694,-25.624061140517476,-14.730362917481912,5,0,0
+second_half,HierAttn_hybrid_b16_onlineSD - HierAttn_hybrid_b16,bs_energy_j,-47.507541582065485,-58.51212013339596,-36.50296303073501,5,0,0
+second_half,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,delay_s,0.18096953437590582,-0.13735492456193857,0.49929399331375024,1,0,4
+second_half,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,backlog_mbit,2.0094846426725383,-7.81964040943587,11.838609694780946,2,0,3
+second_half,HierAttn_hybrid_b16 - LocalEquiv_hybrid_b16,bs_energy_j,20.87875087037805,-0.8216673251825597,42.57916906593866,1,0,4
+second_half,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,delay_s,0.10951350509955046,-0.038415432791952725,0.2574424429910537,1,0,4
+second_half,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,backlog_mbit,1.757050057101921,-2.8320567417309093,6.346156855934751,2,0,3
+second_half,HierAttn_hybrid_b16_onlineSD - LocalEquiv_hybrid_b16_onlineSD,bs_energy_j,11.852006033088589,1.5935770343698579,22.11043503180732,1,0,4

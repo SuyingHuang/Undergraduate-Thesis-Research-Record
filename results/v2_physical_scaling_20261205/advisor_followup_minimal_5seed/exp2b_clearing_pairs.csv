@@ -1,0 +1,25 @@
+window,comparison,metric,mean,ci_low,ci_high,wins,ties,losses
+full256,legacy_true_dpp - legacy_linear,delay_s,-1.6312719022363602,-2.0057324031925363,-1.256811401280184,5,0,0
+full256,legacy_true_dpp - legacy_linear,backlog_mbit,-66.11947075740011,-78.57473365113427,-53.66420786366594,5,0,0
+full256,legacy_true_dpp - legacy_linear,bs_energy_j,-96.74798421797766,-126.19058973823181,-67.30537869772351,5,0,0
+full256,continuation_budgeted_true_dpp - continuation_budgeted_linear,delay_s,-0.29806104958374424,-0.3078967481804432,-0.28822535098704527,5,0,0
+full256,continuation_budgeted_true_dpp - continuation_budgeted_linear,backlog_mbit,-23.922342190657865,-25.104213442509725,-22.740470938806006,5,0,0
+full256,continuation_budgeted_true_dpp - continuation_budgeted_linear,bs_energy_j,-67.81107671528534,-70.03437645707042,-65.58777697350025,5,0,0
+full256,continuation_budgeted_linear - legacy_linear,delay_s,-1.67142255986187,-1.8814423291465545,-1.4614027905771854,5,0,0
+full256,continuation_budgeted_linear - legacy_linear,backlog_mbit,-52.712643949657675,-59.17619480136896,-46.24909309794639,5,0,0
+full256,continuation_budgeted_linear - legacy_linear,bs_energy_j,-52.93140994304689,-63.93537702022076,-41.92744286587301,5,0,0
+full256,continuation_budgeted_true_dpp - legacy_true_dpp,delay_s,-0.33821170720925425,-0.7108717546956167,0.034448340277108136,5,0,0
+full256,continuation_budgeted_true_dpp - legacy_true_dpp,backlog_mbit,-10.515515382915433,-22.620176051868796,1.5891452860379314,5,0,0
+full256,continuation_budgeted_true_dpp - legacy_true_dpp,bs_energy_j,-23.99450244035458,-49.20049896673996,1.2114940860307968,5,0,0
+second_half,legacy_true_dpp - legacy_linear,delay_s,-1.6862920163912047,-2.1305346956530093,-1.2420493371294001,5,0,0
+second_half,legacy_true_dpp - legacy_linear,backlog_mbit,-67.39303380252724,-82.07826547590537,-52.707802129149115,5,0,0
+second_half,legacy_true_dpp - legacy_linear,bs_energy_j,-98.61005000010199,-132.0764948297455,-65.14360517045847,5,0,0
+second_half,continuation_budgeted_true_dpp - continuation_budgeted_linear,delay_s,-0.3018654271034569,-0.32245739761071573,-0.281273456596198,5,0,0
+second_half,continuation_budgeted_true_dpp - continuation_budgeted_linear,backlog_mbit,-24.155123861476362,-26.041774125319137,-22.268473597633587,5,0,0
+second_half,continuation_budgeted_true_dpp - continuation_budgeted_linear,bs_energy_j,-68.63402113984935,-71.45854620680066,-65.80949607289804,5,0,0
+second_half,continuation_budgeted_linear - legacy_linear,delay_s,-1.705158454626978,-1.9334286340128846,-1.4768882752410715,5,0,0
+second_half,continuation_budgeted_linear - legacy_linear,backlog_mbit,-53.35619417359076,-61.062756350705115,-45.6496319964764,5,0,0
+second_half,continuation_budgeted_linear - legacy_linear,bs_energy_j,-52.40103385826478,-61.60502724744505,-43.19704046908451,5,0,0
+second_half,continuation_budgeted_true_dpp - legacy_true_dpp,delay_s,-0.3207318653392299,-0.7562964817624873,0.11483275108402746,4,1,0
+second_half,continuation_budgeted_true_dpp - legacy_true_dpp,backlog_mbit,-10.118284232539873,-24.373957457837236,4.13738899275749,4,1,0
+second_half,continuation_budgeted_true_dpp - legacy_true_dpp,bs_energy_j,-22.42500499801215,-51.399282372072655,6.549272376048357,4,1,0
