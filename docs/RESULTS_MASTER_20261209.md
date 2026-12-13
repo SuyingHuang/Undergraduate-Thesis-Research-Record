@@ -146,3 +146,57 @@ S1 冻结 LocalEquiv 的锚点范围 12–22，中位数 17。两种排名都在
 7. **架构归因与缓存。** HierAttn 对 LocalEquiv 写「跨站注意力 + 独立人数头的整体分层架构优势」，并注明支持该结论的 S1/S2 配对场景。71.2% 是 M2 BS 求解总复用率，对 1,579,416 次请求，跨批命中 226,085 次（14.3%），批内合并 898,016 次（56.9%）。[M2 原报告](../results/v2_physical_scaling_20261205/milestone2_algo_upgrade_5seed/report.md)
 
 历史求解器同目标加速另见 [BS 优化器报告](../results/solver_objective_diagnostics_20261202/bs_optimizer_speedup/report.md)、[静态 anytime 汇总](../results/solver_objective_diagnostics_20261202/static/anytime_summary.csv) 和 [静态计时汇总](../results/solver_objective_diagnostics_20261202/static/timing_summary.csv)。
+
+## 节 A · P0 物理与统计修复补录
+
+原表保留历史实验口径。本节的 P0 数值来自与 M3 匹配的五种子补实验，种子为 42、123、456、789、1000。时延罚值为 s/任务，积压为帧末全网 Mbit，BS 能耗为 J/站/帧。配对区间采用双侧 95% Student-t，自由度为 4。[P0 审计报告](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md)
+
+### P0-1 · S3 单星共享
+
+`single_sat_shared` 将每帧新旧任务共同计入单星处理量与能耗。S3 同时启用统一完成判据。各方法的 370 个过境帧中，超过 100 Mbit 的帧数为 G1 107→0、LDA_trueDPP 2→0、冻结 HierAttn 17→0、fastSD 25→0，MTD 与 C 均为 0→0。修复后物理硬违约为零，单星处理量峰值为 96.125 Mbit（约 96.1 Mbit），能耗峰值为 80.000 J。[S3 物理复算](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_1_rf_physical.csv)
+
+| 方法（S3 过境窗 [34,108)） | 时延罚值 | 积压 | BS 能耗 |
+| --- | ---: | ---: | ---: |
+| LDA_trueDPP | 3.028 | 13.36 | 79.04 |
+| HierAttn_hybrid_b16_fastSD | 3.658 | 32.30 | 127.54 |
+| C_trueDPP_b16 | 3.712 | 39.19 | 128.45 |
+| MTD | 3.828 | 46.32 | 136.10 |
+| HierAttn_hybrid_b16（冻结） | 3.860 | 38.50 | 142.17 |
+| LDA_G1 | 4.534 | 73.55 | 171.14 |
+
+在修复后的 S3 过境窗，LDA_trueDPP 相对 LDA_G1 的罚值、积压、能耗降幅依次为 **33.2% / 81.8% / 53.8%**。这对原生配置同时切换了线性／精确评分与顺序／交错搜索；S1/S2 的独立评分效应见 P0-3。fastSD 减冻结 HierAttn 的过境罚值差为 −0.201 [−0.795, +0.393] s/任务，区间跨零。[P0 报告及区间](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md)
+
+### P0-2 · 统一完成判据
+
+S1/S2 采用 `1e-6 bit` 完成容差，统一归零 67,290 个新任务的微小正残量，最大原始残量为 8.83×10⁻⁷ bit，旧 BS 与旧卫星均为零次。完成率按统一容差和跨帧事件计算。已完成 P95 使用精确完成时刻，含右删失 P95 用窗口结束时的已等待时长表示未完成任务的观察下界。二者分别报告。[事件合计](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_2_event_totals.csv) · [容差检查](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_2_completion_sensitivity.csv)
+
+| S1 全程方法 | 时延罚值 | 积压 | BS 能耗 | 当帧完成 | 窗口总完成 | 已完成 P95 / 含删失下界 P95（s） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HierAttn_hybrid_b16_onlineSD | 4.382 | 70.92 | 128.31 | 73.641% | 99.965% | 7.364 / 7.364 |
+| LDA_G1 | 4.362 | 81.79 | 130.92 | 74.350% | 99.954% | 6.691 / 6.691 |
+
+onlineSD 减 LDA_G1 的罚值差为 +0.020 [−0.057, +0.097] s/任务，区间跨零。onlineSD 的积压和 BS 能耗均值更低。[S1/S2 指标与口径](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md)
+
+### P0-3 · 原生 LDA 等预算完全交叉
+
+以下各格依次列五种子全程均值（时延罚值 / 积压 / BS 能耗）。在两个场景，精确评分配顺序搜索的罚值和积压均值最低。
+
+| 场景 | 评分 | 顺序搜索 | 交错搜索 |
+| --- | --- | ---: | ---: |
+| S1 | linear | 4.362 / 81.79 / 130.92 | 4.350 / 77.02 / 130.64 |
+| S1 | true_dpp | 4.205 / 65.39 / 129.87 | 4.263 / 67.94 / 128.57 |
+| S2 | linear | 4.499 / 81.43 / 135.41 | 4.454 / 77.81 / 136.74 |
+| S2 | true_dpp | 4.375 / 70.69 / 130.72 | 4.419 / 72.37 / 134.97 |
+
+评分主效应在 S1/S2 分别降低罚值 0.122/0.079 s/任务、积压 12.742/8.090 Mbit，四个区间均排除零。搜索顺序在两项指标上的主效应区间均跨零，交互方向表明交错搜索削弱了这两个场景的评分收益。[四格汇总](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_3_factorial_2x2_summary.csv) · [配对效应](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_3_paired_effects.csv)
+
+**预算口径。** M1/M2 的原生 LDA 历史宽搜使用动态 $\delta_t$，未设置独立的候选数硬上限。M1 常规场景 $V=0.3$ 下，G1 与 trueDPP 实评均值分别为 96.31 和 98.71，峰值均为 135。S3 的原生 LDA 沿用宽搜，P0 修复版全程均值为 74.66/75.08，过境窗为 127.73/128.42，峰值均为 135。M3/P0 的 S1/S2 比较使用 $b\leq16$ 截断版；P0-3 的四格保持相同上限。引用时注明范围和版本。[M1 报告](../results/v2_physical_scaling_20261205/step2_unified_and_pareto_5seed/report.md) · [M2 报告](../results/v2_physical_scaling_20261205/milestone2_algo_upgrade_5seed/report.md) · [P0 报告](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md)
+
+## 节 B · Phase 1–3D 扩展机制探索结论
+
+**收官决定为保留现有默认旗舰，停止继续扩展 Phase 3E。** 扩展实现、测试和各阶段的顶层报告、独立审核记录归档至 `codex/phase1-3d-exploration`。[探索归档分支](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/tree/codex/phase1-3d-exploration)
+
+1. **需求门控（Phase 2）。** 至少观测四帧后，以最近八帧跨站卸载需求均值判定。最大站需求为正且至少为最小站的 1.5 倍时，才启用跨站负载候选。`Gated_DropDuplicate` 相对 Baseline 在 S1/S2 的罚值差为 −0.208/−0.154 s/任务，均 5/5 同向；−0.210/−0.144 属于 `Gated_AdaptiveBudget`。对称 legacy 的门控全程关闭，Always_Restore 的 +0.460 s/任务变为 Gated_DropDuplicate 的 −0.011 [−0.098, +0.075]。Phase 3A 的新负载实验显示，固定门控在动态场景的优势随负载变化。[Phase 2 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase2_adaptive_candidate_5seed/report.md) · [Phase 3A 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3a_load_generalization/report.md)
+2. **分站名额的结构价值（Phase 3B）。** 固定 KQ 人数来源，Station_QSum 相对 Global_QSum 的动态全程罚值差为 −0.072 s/任务，5/5 模型组和 10/10 环境同向，P1 的 Holm p=0.004677。该配对的积压差为 −2.99 Mbit；对 K0 和 KQ 等权后的分站主效应为 −3.22 Mbit。[Phase 3B 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3b_station_quota_5seed/report.md)
+3. **表示漂移与教师偏置（Phase 3C）。** 在线更新主干使冻结的离线名额头输入发生漂移。在共同教师状态上，Live + Fixed 的期末 KQ MAE 为 3.203，固定特征保持初始约 0.766。旧 C 教师在 3C 的 BS2 平均上星人数为 0.0063，仅 0.56% 的帧有非零名额，按总人数计算约为 0.14% 份额；0.07% 为 3B 报告的份额。五项主检验经 Holm 校正均未显著，因此收官版本不纳入名额同步蒸馏。[Phase 3C 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3c_online_quota_5seed/report.md)
+4. **教师站序与条件穷举（Phase 3D）。** A0 稳定期，C0 对三站的搜索机会覆盖率为 100%/50%/0%，C3/C4 均为 50%/50%/50%。在动态稳定期，C3 相对 C0 的最差站罚值从 4.825 降至 4.552 s/任务，全网平均罚值升高 0.149 s/任务（10/10 环境，Holm p=1.70×10⁻⁶）。C3/C4 的平均罚值为 4.234/4.227 s/任务，积压约 57.2 Mbit，已完成任务 P99 为 9.12–9.40 s。Station_K0 为 4.193 s/任务、50.37 Mbit、P99 7.85 s，Station_K4 为 4.188 s/任务、50.19 Mbit。两种神经方法的端到端计时均值约 172 ms，C3/C4 为 346/336 ms。Station_K4 相对 C3 的动态稳定期罚值配对区间跨零，相对 Pressure_K4（4.211 s/任务）也未通过 Holm 校正。固定名额条件穷举共核验 259,925 个组合。独立的 512,000 对等量抽样显示，相同试探次数下跨站交换潜在改善 0.05140，是站内 0.01838 的 **2.80 倍**，单位为即时 True DPP 目标值。[Phase 3D 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3d_teacher_ranking_5seed/report.md)

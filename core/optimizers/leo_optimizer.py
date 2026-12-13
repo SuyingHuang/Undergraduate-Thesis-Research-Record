@@ -44,14 +44,18 @@ class LegacyLEO_Optimizer:
 
         return nu_high, mu_high
 
-    def optimize(self, L_t, Q_t, T_avail):
+    def optimize(self, L_t, Q_t, T_avail, energy_limit=None):
         """原始逐用户循环版本（保留用于对照验证）"""
+        E_max = self.cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+        if E_max < 0:
+            raise ValueError('energy_limit must be nonnegative')
+        if E_max == 0.0:
+            return np.zeros_like(L_t, dtype=float)
         nu_high_calc, mu_high_calc = self.get_search_bounds(L_t, Q_t, T_avail)
 
         phi = self.cfg.phi
         kappa2 = self.cfg.kappa2
         f_max = self.cfg.f_max_Sat
-        E_max = self.cfg.E_max_Sat
         K_p = self.paoi_weight
         w = self.cfg.w
 
@@ -165,14 +169,18 @@ class LegacyLEO_Optimizer:
 
         return f_final
 
-    def optimize_vectorized(self, L_t, Q_t, T_avail):
+    def optimize_vectorized(self, L_t, Q_t, T_avail, energy_limit=None):
         """向量化版本：批量求解所有用户的卫星频率分配，数值结果与逐用户循环一致。"""
+        E_max = self.cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+        if E_max < 0:
+            raise ValueError('energy_limit must be nonnegative')
+        if E_max == 0.0:
+            return np.zeros_like(L_t, dtype=float)
         nu_high_calc, mu_high_calc = self.get_search_bounds(L_t, Q_t, T_avail)
 
         phi = self.cfg.phi
         kappa2 = self.cfg.kappa2
         f_max = self.cfg.f_max_Sat
-        E_max = self.cfg.E_max_Sat
         K_p = self.paoi_weight
         w = self.cfg.w
 
@@ -285,7 +293,7 @@ class LegacyLEO_Optimizer:
 
         return f_final
 
-    def optimize_multi_candidate(self, L_stack, Q_all, T_avail_stack):
+    def optimize_multi_candidate(self, L_stack, Q_all, T_avail_stack, energy_limit=None):
         """
         一次性求解 K 个候选的全部 LEO 频率分配。
         各候选独立 nu/mu 二分搜索，每轮迭代处理 K×N 用户。
@@ -293,13 +301,18 @@ class LegacyLEO_Optimizer:
         :param L_stack:        (K, N) 各候选各用户卫星任务量
         :param Q_all:         (N,)   共享的卫星队列积压
         :param T_avail_stack: (K, N) 各候选各用户可用计算时间
+        :param energy_limit:  可选覆盖单星剩余能量上限（默认 cfg.E_max_Sat）
         :return: f_stack (K, N)
         """
+        E_max = self.cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+        if E_max < 0:
+            raise ValueError('energy_limit must be nonnegative')
+        if E_max == 0.0:
+            return np.zeros_like(L_stack, dtype=float)
         K, N = L_stack.shape
         phi = self.cfg.phi
         kappa2 = self.cfg.kappa2
         f_max = self.cfg.f_max_Sat
-        E_max = self.cfg.E_max_Sat
         K_p = self.paoi_weight
         w = self.cfg.w
         M_prime = K_p * w / self.paoi_future_frequency
@@ -447,9 +460,14 @@ class LegacyLEO_Optimizer:
 class LEO_Optimizer(LegacyLEO_Optimizer):
     """Primal recovery under total frequency and actual satellite energy."""
 
-    def optimize(self, L_t, Q_t, T_avail):
+    def optimize(self, L_t, Q_t, T_avail, energy_limit=None, old_left=0.0):
         from core.optimizers.coupled import recover_primal
-        seed = super().optimize_vectorized(L_t, Q_t, T_avail)
+        E_max = self.cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+        if E_max < 0:
+            raise ValueError('energy_limit must be nonnegative')
+        if E_max == 0.0:
+            return np.zeros_like(L_t, dtype=float)
+        seed = super().optimize_vectorized(L_t, Q_t, T_avail, energy_limit=E_max)
         if self.cfg.resource_solver == 'legacy':
             return seed
         if self.cfg.resource_solver != 'coupled':
@@ -458,28 +476,39 @@ class LEO_Optimizer(LegacyLEO_Optimizer):
             L_t, Q_t, T_avail, seed, self.cfg,
             capacity=self.cfg.f_max_Sat, kappa=self.cfg.kappa2,
             queue_weight=self.queue_weight, paoi_weight=self.paoi_weight,
-            energy_limit=self.cfg.E_max_Sat,
-            future_frequency=self.paoi_future_frequency)
+            energy_limit=E_max,
+            future_frequency=self.paoi_future_frequency,
+            old_left=max(0.0, float(old_left)))
 
-    def optimize_vectorized(self, L_t, Q_t, T_avail):
-        return self.optimize(L_t, Q_t, T_avail)
+    def optimize_vectorized(self, L_t, Q_t, T_avail, energy_limit=None, old_left=0.0):
+        return self.optimize(
+            L_t, Q_t, T_avail, energy_limit=energy_limit, old_left=old_left)
 
-    def optimize_multi_candidate(self, L_stack, Q_all, T_avail_stack):
+    def optimize_multi_candidate(self, L_stack, Q_all, T_avail_stack,
+                                 energy_limit=None, old_left=0.0):
+        E_max = self.cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+        if E_max < 0:
+            raise ValueError('energy_limit must be nonnegative')
+        if E_max == 0.0:
+            return np.zeros_like(L_stack, dtype=float)
         if self.cfg.resource_solver == 'legacy':
-            return super().optimize_multi_candidate(L_stack, Q_all, T_avail_stack)
+            return super().optimize_multi_candidate(
+                L_stack, Q_all, T_avail_stack, energy_limit=E_max)
 
         # Vectorize the expensive legacy nu/mu searches across candidates,
         # then retain the exact same per-candidate primal recovery and score.
         from core.optimizers.coupled import recover_primal
         seeds = super().optimize_multi_candidate(
-            L_stack, Q_all, T_avail_stack)
+            L_stack, Q_all, T_avail_stack, energy_limit=E_max)
+        old_left_val = max(0.0, float(old_left))
         return np.stack([
             recover_primal(
                 L, Q_all, T, seed, self.cfg,
                 capacity=self.cfg.f_max_Sat, kappa=self.cfg.kappa2,
                 queue_weight=self.queue_weight,
                 paoi_weight=self.paoi_weight,
-                energy_limit=self.cfg.E_max_Sat,
-                future_frequency=self.paoi_future_frequency)
+                energy_limit=E_max,
+                future_frequency=self.paoi_future_frequency,
+                old_left=old_left_val)
             for L, T, seed in zip(L_stack, T_avail_stack, seeds)
         ])

@@ -111,8 +111,8 @@ class EquivariantAAgent(AuditedAAgent):
         frequencies = self._solve_bs(*args, **kwargs)
         return cap_bs_frequencies(self.cfg, frequencies, self.limit_corrections, self.limit_excess)
 
-    def _capped_leo(self, workload, queue, available):
-        frequencies = self._solve_leo(workload, queue, available)
+    def _capped_leo(self, workload, queue, available, **kwargs):
+        frequencies = self._solve_leo(workload, queue, available, **kwargs)
         return cap_sat_frequencies(self.cfg, frequencies, workload, available,
                                    self.limit_corrections, self.limit_excess)
 

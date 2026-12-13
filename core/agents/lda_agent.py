@@ -293,6 +293,9 @@ class LDAAgent:
         T_avail_sat_stack = np.zeros((K, N))
         mask_bs_list, mask_sat_list = [], []
 
+        sat_model = getattr(self.cfg, 'sat_resource_model', 'multi_sat_ledger')
+        sat_occupied = float(getattr(env, 'T_Sat_left_prev', 0.0)) if sat_model == 'single_sat_shared' else 0.0
+
         for k, b_mat in enumerate(unseen_candidates):
             l_all[k] = l_mat
             b_all[k] = b_mat
@@ -316,7 +319,11 @@ class LDAAgent:
                                    where=mask_sat & (R_sat > 0))
             T_avail_sat_raw = self.cfg.tau - T_tran_sat - T_prop
             validate_sat_time_constraint(T_avail_sat_raw, mask_sat, T_prop, T_tran_sat)
-            T_avail_sat_stack[k] = np.maximum(0, T_avail_sat_raw).ravel()
+            if sat_model == 'single_sat_shared':
+                T_avail_sat_eff = self.cfg.tau - np.maximum(T_tran_sat + T_prop, sat_occupied)
+                T_avail_sat_stack[k] = np.maximum(0.0, T_avail_sat_eff).ravel()
+            else:
+                T_avail_sat_stack[k] = np.maximum(0, T_avail_sat_raw).ravel()
 
         # ---- Phase 2: 批量优化 (所有候选一次求解) ----
         old_bs_plans = [None] * K
@@ -346,9 +353,16 @@ class LDAAgent:
                     T_tran_bs_stack, env.T_BS_left_prev,
                     old_left_per_bs=old_left_per_bs)           # (K, N)
 
-            f_sat_all = self.leo_opt.optimize_multi_candidate(
-                L_to_sat_stack, env.Q_sat.ravel(),
-                T_avail_sat_stack)                              # (K, N)
+            if sat_model == 'single_sat_shared':
+                f_sat_all = self.leo_opt.optimize_multi_candidate(
+                    L_to_sat_stack, env.Q_sat.ravel(), T_avail_sat_stack,
+                    energy_limit=float(getattr(env, 'current_sat_energy_limit', self.cfg.E_max_Sat)),
+                    old_left=float(getattr(env, 'current_sat_old_left', 0.0)),
+                )
+            else:
+                f_sat_all = self.leo_opt.optimize_multi_candidate(
+                    L_to_sat_stack, env.Q_sat.ravel(),
+                    T_avail_sat_stack)                              # (K, N)
 
         # ---- Phase 3: 逐候选计算 G1 ----
         f_local = np.ones((I, J)) * self.cfg.f_max_UE
@@ -518,13 +532,32 @@ class LDAAgent:
         T_left_prev_mat = np.broadcast_to(
             old_occupied_for_new[:, None], T_tran_bs.shape)
 
+        unified_completion = (
+            getattr(self.cfg, 'completion_accounting_mode', 'legacy') == 'unified'
+        )
+        completion_tol = float(getattr(self.cfg, 'completion_tolerance_bits', 1e-6))
+
         t_proc_bs_new = np.maximum(0, self.cfg.tau - np.maximum(T_tran_bs, T_left_prev_mat))
-        l_proc_bs_new = np.minimum(L_to_bs, (f_bs * t_proc_bs_new) / phi)
+        raw_l_proc_bs_new = np.minimum(L_to_bs, (f_bs * t_proc_bs_new) / phi)
+        raw_l_proc_sat_new = np.minimum(L_to_sat, (f_sat * T_avail_sat) / phi)
 
-        l_proc_sat_new = np.minimum(L_to_sat, (f_sat * T_avail_sat) / phi)
+        raw_l_left_bs_new = np.maximum(0.0, L_to_bs - raw_l_proc_bs_new)
+        raw_l_left_sat_new = np.maximum(0.0, L_to_sat - raw_l_proc_sat_new)
 
-        l_left_bs_new = L_to_bs - l_proc_bs_new
-        l_left_sat_new = L_to_sat - l_proc_sat_new
+        if unified_completion:
+            zeroed_bs_new = (raw_l_left_bs_new > 0.0) & (raw_l_left_bs_new <= completion_tol)
+            zeroed_sat_new = (raw_l_left_sat_new > 0.0) & (raw_l_left_sat_new <= completion_tol)
+            l_left_bs_new = np.where(raw_l_left_bs_new <= completion_tol, 0.0, raw_l_left_bs_new)
+            l_left_sat_new = np.where(raw_l_left_sat_new <= completion_tol, 0.0, raw_l_left_sat_new)
+            l_proc_bs_new = L_to_bs - l_left_bs_new
+            l_proc_sat_new = L_to_sat - l_left_sat_new
+        else:
+            zeroed_bs_new = np.zeros_like(L_to_bs, dtype=bool)
+            zeroed_sat_new = np.zeros_like(L_to_sat, dtype=bool)
+            l_proc_bs_new = raw_l_proc_bs_new
+            l_proc_sat_new = raw_l_proc_sat_new
+            l_left_bs_new = L_to_bs - l_proc_bs_new
+            l_left_sat_new = L_to_sat - l_proc_sat_new
 
         # ==========================================
         # 2. 旧任务的处理量 (基站硬拦截 + 卫星矩阵账本融合)
@@ -544,7 +577,14 @@ class LDAAgent:
             old_bs_frequency_shares = old_bs_plan.get('frequency_shares')
             old_bs_ages = old_bs_plan.get('ages')
 
-        l_left_old_bs = np.maximum(0.0, env.L_BS_left_prev_vec - l_proc_old_bs)
+        raw_l_left_old_bs = np.maximum(0.0, env.L_BS_left_prev_vec - l_proc_old_bs)
+        if unified_completion:
+            zeroed_old_bs = (raw_l_left_old_bs > 0.0) & (raw_l_left_old_bs <= completion_tol)
+            l_left_old_bs = np.where(raw_l_left_old_bs <= completion_tol, 0.0, raw_l_left_old_bs)
+            l_proc_old_bs = env.L_BS_left_prev_vec - l_left_old_bs
+        else:
+            zeroed_old_bs = np.zeros_like(raw_l_left_old_bs, dtype=bool)
+            l_left_old_bs = raw_l_left_old_bs
         l_left_bs_total = l_left_old_bs + l_left_bs_new
 
         # 系统当前帧总处理量矩阵：新任务 + 基站旧任务 + 卫星环境矩阵账本清算的量
@@ -575,9 +615,15 @@ class LDAAgent:
                 L_to_bs[i], f_bs[i], t_proc_bs_new[i], self.cfg,
                 kappa1, self.cfg.f_max_BS, float(l_left_old_bs[i].sum()))
         f_sat_energy_limit = (self.cfg.E_max_Sat / (kappa2 * self.cfg.tau)) ** (1 / 3)
+        sat_old_left = (
+            float(getattr(env, 'current_sat_old_left', 0.0))
+            if getattr(self.cfg, 'sat_resource_model', 'multi_sat_ledger') == 'single_sat_shared'
+            else 0.0
+        )
         _, paoi_sat, _ = node_metrics(
             L_to_sat, f_sat, T_avail_sat, self.cfg, kappa2,
-            min(self.cfg.f_max_Sat, f_sat_energy_limit))
+            min(self.cfg.f_max_Sat, f_sat_energy_limit),
+            old_left=sat_old_left)
 
         paoi_total = paoi_bs + paoi_sat + paoi_loc
 
@@ -630,6 +676,14 @@ class LDAAgent:
             'l_proc_total': l_proc_total,
             'l_proc_bs': l_proc_bs_new,
             'l_proc_sat': l_proc_sat_new,
+            'raw_l_proc_bs': raw_l_proc_bs_new,
+            'raw_l_proc_sat': raw_l_proc_sat_new,
+            'raw_l_left_bs': raw_l_left_bs_new,
+            'raw_l_left_sat': raw_l_left_sat_new,
+            'raw_l_left_old_bs': raw_l_left_old_bs,
+            'zeroed_bs_new': zeroed_bs_new,
+            'zeroed_sat_new': zeroed_sat_new,
+            'zeroed_old_bs': zeroed_old_bs,
             'l_proc_old_bs': l_proc_old_bs,  # 给 Env 更新 BS Q 使用
             'l_left_old_bs': l_left_old_bs,
             'l_left_bs': l_left_bs_new,

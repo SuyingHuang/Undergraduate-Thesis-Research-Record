@@ -69,8 +69,20 @@ class HeuristicAgent(LDAAgent):
         # B. 卫星资源分配
         T_tran_sat = np.divide(L_to_sat, R_sat, out=np.zeros_like(L_to_sat, dtype=float),
                                where=mask_sat & (R_sat > 0))
-        T_avail_sat = np.maximum(0, self.cfg.tau - T_tran_sat - T_prop)
-        f_sat_flat = self.leo_opt.optimize_vectorized(L_to_sat.flatten(), env.Q_sat.flatten(), T_avail_sat.flatten())
+        sat_model = getattr(self.cfg, 'sat_resource_model', 'multi_sat_ledger')
+        if sat_model == 'single_sat_shared':
+            sat_occupied = float(getattr(env, 'T_Sat_left_prev', 0.0))
+            T_avail_sat = np.maximum(
+                0.0, self.cfg.tau - np.maximum(T_tran_sat + T_prop, sat_occupied))
+            f_sat_flat = self.leo_opt.optimize_vectorized(
+                L_to_sat.flatten(), env.Q_sat.flatten(), T_avail_sat.flatten(),
+                energy_limit=float(getattr(env, 'current_sat_energy_limit', self.cfg.E_max_Sat)),
+                old_left=float(getattr(env, 'current_sat_old_left', 0.0)),
+            )
+        else:
+            T_avail_sat = np.maximum(0, self.cfg.tau - T_tran_sat - T_prop)
+            f_sat_flat = self.leo_opt.optimize_vectorized(
+                L_to_sat.flatten(), env.Q_sat.flatten(), T_avail_sat.flatten())
         f_sat = f_sat_flat.reshape(I, J)
 
         # C. 复用父类的计算目标函数逻辑

@@ -198,12 +198,19 @@ class Milestone2Agent(TopKAgent):
         reject_rounding(sums, self.cfg.f_max_BS, 'bs_frequency', None, None)
         return frequencies
 
-    def _capped_leo(self, workload, queue, available):
-        frequencies = self._solve_leo(workload, queue, available)
+    def _capped_leo(self, workload, queue, available, **kwargs):
+        frequencies = self._solve_leo(workload, queue, available, **kwargs)
         _check_frequencies(frequencies)
-        served = np.minimum(workload, frequencies * available / self.cfg.phi)
+        raw_served = np.minimum(workload, frequencies * available / self.cfg.phi)
+        if getattr(self.cfg, 'completion_accounting_mode', 'legacy') == 'unified':
+            tol = float(getattr(self.cfg, 'completion_tolerance_bits', 1e-6))
+            raw_left = np.maximum(0.0, workload - raw_served)
+            served = np.where(raw_left <= tol, workload, raw_served)
+        else:
+            served = raw_served
         energy = np.sum(self.cfg.kappa2 * self.cfg.phi * frequencies ** 2 * served, axis=-1)
-        reject_rounding(energy, self.cfg.E_max_Sat, 'sat_energy', None, None)
+        limit = self.cfg.E_max_Sat if kwargs.get('energy_limit') is None else float(kwargs['energy_limit'])
+        reject_rounding(energy, limit, 'sat_energy', None, None)
         reject_rounding(frequencies.sum(axis=-1), self.cfg.f_max_Sat, 'sat_frequency', None, None)
         return frequencies
 

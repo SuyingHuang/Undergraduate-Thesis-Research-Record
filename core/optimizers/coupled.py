@@ -182,12 +182,13 @@ def _solve_capacity_kkt(lo, hi, complete, a_delay, b_benefit, a_quad, b_cubic):
 
 def node_metrics(L, f, available, cfg, kappa, future_frequency, old_left=0.0):
     """Shared by primal optimization and the reported upper-level score."""
+    tol = float(getattr(cfg, 'completion_tolerance_bits', 1e-6))
     L, f = np.asarray(L), np.asarray(f)
     available = np.maximum(0.0, available)
     processed = np.minimum(L, f * available / cfg.phi)
     leftover = np.maximum(0.0, L - processed)
-    # Roundoff at a completion boundary (less than one millionth of a bit).
-    leftover = np.where(leftover <= 1e-6, 0.0, leftover)
+    # Roundoff at a completion boundary (default: 1e-6 bit).
+    leftover = np.where(leftover <= tol, 0.0, leftover)
     processed = L - leftover
     complete_time = cfg.tau - available + np.divide(
         cfg.phi * processed, f, out=np.zeros_like(f), where=f > 0)
@@ -203,17 +204,18 @@ def mandatory_partial_mask(L, available, cfg, *, capacity, kappa,
 
     A nontrivial task with no processing time, or whose minimum completion
     frequency/energy exceeds a hard cap, must be B.  The minimum accounts for
-    node_metrics' 1e-6-bit completion tolerance, so borderline tasks remain
+    node_metrics' completion tolerance, so borderline tasks remain
     classifiable.  B still has an optimized frequency when time is available.
     """
+    tol = float(getattr(cfg, 'completion_tolerance_bits', 1e-6))
     L = np.asarray(L, dtype=float)
     available = np.maximum(0.0, np.asarray(available, dtype=float))
-    # node_metrics rounds residuals of at most 1e-6 bit to completion.
-    active = L > 1e-6
+    # node_metrics rounds residuals of at most tol bits to completion.
+    active = L > tol
     no_time = available <= 0
     with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
         minimum_complete_frequency = np.divide(
-            cfg.phi * np.maximum(0.0, L - 1e-6), available,
+            cfg.phi * np.maximum(0.0, L - tol), available,
             out=np.full_like(L, np.inf), where=~no_time)
         too_large = minimum_complete_frequency > capacity * (1 + 1e-12)
         if energy_limit is None:

@@ -46,10 +46,14 @@ class SAGINEnvironment:
         # 记录天空中所有正在飞离的“旧卫星”的剩余任务量
         # 列表中存储的是形状为 (I, J) 的 numpy 矩阵，确保每个用户的积压被精准追踪
         self.sat_ledger = []
+        self.sat_ledger_ids = []
 
         # 记录当前帧自然流逝所清算的旧卫星总能耗和各用户队列减少量，供 Agent 读取
         self.current_e_sat_old = 0.0
         self.current_q_sat_reduction_mat = np.zeros((cfg.I, cfg.J))
+        self.T_Sat_left_prev = 0.0
+        self.current_sat_energy_limit = float(cfg.E_max_Sat)
+        self.current_sat_old_left = 0.0
         self._sat_frame_plan = None
 
         self._space_adapter = None
@@ -58,6 +62,13 @@ class SAGINEnvironment:
         elif getattr(cfg, 'channel_backend', 'legacy') != 'legacy':
             raise ValueError('unknown channel backend')
         self.reset()
+
+    @property
+    def current_satellite_id(self):
+        scenario = getattr(self, '_space_scenario', None)
+        if isinstance(scenario, dict) and scenario.get('satellite_id'):
+            return str(scenario['satellite_id'])
+        return 'default_sat'
 
     @property
     def Q_sat_pending(self):
@@ -121,9 +132,21 @@ class SAGINEnvironment:
         # 🚨【关键修复：清空飞行账本】🚨
         # 严防上一局积压在天上的残余卫星变成“幽灵”带入新一局
         self.sat_ledger = []
+        self.sat_ledger_ids = []
         self.current_e_sat_old = 0.0
         self.current_q_sat_reduction_mat = np.zeros((I, J))
+        self.T_Sat_left_prev = 0.0
+        self.current_sat_energy_limit = float(self.cfg.E_max_Sat)
+        self.current_sat_old_left = 0.0
         self._sat_frame_plan = None
+
+    def _completion_cleanup_tol(self):
+        mode = getattr(self.cfg, 'completion_accounting_mode', 'legacy')
+        if mode == 'unified':
+            return float(getattr(self.cfg, 'completion_tolerance_bits', 1e-6))
+        if mode == 'legacy':
+            return 1e-9
+        raise ValueError(f'invalid completion_accounting_mode: {mode!r}')
 
     def prepare_frame(self):
         """Plan old-satellite service for this frame without mutating queues.
@@ -148,36 +171,194 @@ class SAGINEnvironment:
                 self.cfg, self.L_BS_left_prev_vec, self.E_BS)
         else:
             self.current_old_bs_plan = None
+
+        sat_model = getattr(self.cfg, 'sat_resource_model', 'multi_sat_ledger')
+        if sat_model not in ('multi_sat_ledger', 'single_sat_shared'):
+            raise ValueError(f'invalid sat_resource_model: {sat_model!r}')
+        unified = getattr(self.cfg, 'completion_accounting_mode', 'legacy') == 'unified'
+        cleanup_tol = self._completion_cleanup_tol()
+
         phi, tau = self.cfg.phi, self.cfg.tau
         f_limit_energy = (self.cfg.E_max_Sat / (self.cfg.kappa2 * tau)) ** (1 / 3)
         f_effective = min(self.cfg.f_max_Sat, f_limit_energy)
         max_process = f_effective * tau / phi
         service = np.zeros((self.cfg.I, self.cfg.J))
-        remaining, energies = [], []
-        for leftover in self.sat_ledger:
-            total = float(np.sum(leftover))
-            if total <= 1e-9:
-                continue
-            processed = min(total, max_process)
-            processed_mat = leftover * (processed / total)
-            service += processed_mat
-            # Use exactly the frequency required over one frame. It cannot
-            # exceed f_effective, so every old satellite respects E_max_Sat.
-            frequency = phi * processed / tau
-            energy = self.cfg.kappa2 * phi * frequency ** 2 * processed
-            if energy > self.cfg.E_max_Sat * (1 + 1e-9):
-                raise RuntimeError("Old-satellite energy constraint violated")
-            energies.append(float(energy))
-            remain = leftover - processed_mat
-            if np.sum(remain) > 1e-9:
-                remaining.append(remain)
-        self._sat_frame_plan = {
-            'service': service,
-            'remaining': remaining,
-            'energies': energies,
-            'energy_total': float(np.sum(energies)),
-            'ledger_loads': [float(np.sum(x)) for x in self.sat_ledger],
-        }
+        remaining, remaining_ids, energies = [], [], []
+        zeroed_old_sat_count = 0
+        zeroed_old_sat_max_raw_bits = 0.0
+        current_sat_id = self.current_satellite_id
+
+        if sat_model == 'multi_sat_ledger':
+            for leftover in self.sat_ledger:
+                total = float(np.sum(leftover))
+                if total <= cleanup_tol:
+                    continue
+                processed = min(total, max_process)
+                processed_mat = leftover * (processed / total)
+                raw_remain = np.maximum(0.0, leftover - processed_mat)
+                if unified:
+                    zeroed = (raw_remain > 0.0) & (raw_remain <= cleanup_tol)
+                    if np.any(zeroed):
+                        zeroed_old_sat_count += int(np.count_nonzero(zeroed))
+                        zeroed_old_sat_max_raw_bits = max(
+                            zeroed_old_sat_max_raw_bits,
+                            float(np.max(raw_remain[zeroed])),
+                        )
+                    remain = np.where(raw_remain <= cleanup_tol, 0.0, raw_remain)
+                    processed_mat = leftover - remain
+                else:
+                    remain = raw_remain
+                service += processed_mat
+                # Use exactly the frequency required over one frame. It cannot
+                # exceed f_effective, so every old satellite respects E_max_Sat.
+                frequency = phi * processed / tau
+                energy = self.cfg.kappa2 * phi * frequency ** 2 * processed
+                if energy > self.cfg.E_max_Sat * (1 + 1e-9):
+                    raise RuntimeError("Old-satellite energy constraint violated")
+                energies.append(float(energy))
+                if np.sum(remain) > cleanup_tol:
+                    remaining.append(remain)
+            self.T_Sat_left_prev = 0.0
+            self.current_sat_energy_limit = float(self.cfg.E_max_Sat)
+            self.current_sat_old_left = 0.0
+            self._sat_frame_plan = {
+                'service': service,
+                'remaining': remaining,
+                'remaining_ids': [],
+                'energies': energies,
+                'energy_total': float(np.sum(energies)),
+                'ledger_loads': [float(np.sum(x)) for x in self.sat_ledger],
+                'sat_resource_model': sat_model,
+                'current_sat_id': current_sat_id,
+                'occupied': 0.0,
+                'energy_remaining': float(self.cfg.E_max_Sat),
+                'old_left_current_sat': 0.0,
+                'current_sat_old_energy': 0.0,
+                'current_sat_old_frequency': 0.0,
+                'current_sat_old_service': np.zeros((self.cfg.I, self.cfg.J)),
+                'current_sat_old_remaining': np.zeros((self.cfg.I, self.cfg.J)),
+                'other_sat_energies': list(energies),
+                'other_sat_frequencies': [],
+                'zeroed_old_sat_count': zeroed_old_sat_count,
+                'zeroed_old_sat_max_raw_bits': zeroed_old_sat_max_raw_bits,
+            }
+        else:
+            # Single-satellite shared resource model: all historical backlog on
+            # current_sat_id shares one f_max_Sat and E_max_Sat budget with new
+            # tasks arriving on current_sat_id (old-first clearing, symmetric to BS).
+            ledger_ids = (
+                list(self.sat_ledger_ids)
+                if len(self.sat_ledger_ids) == len(self.sat_ledger)
+                else [current_sat_id] * len(self.sat_ledger)
+            )
+            same_sat_old = np.zeros((self.cfg.I, self.cfg.J))
+            other_entries = []
+            for sat_id, leftover in zip(ledger_ids, self.sat_ledger):
+                if sat_id == current_sat_id:
+                    same_sat_old += leftover
+                else:
+                    other_entries.append((sat_id, leftover))
+
+            other_energies = []
+            other_frequencies = []
+            for sat_id, leftover in other_entries:
+                total = float(np.sum(leftover))
+                if total <= cleanup_tol:
+                    continue
+                processed = min(total, max_process)
+                processed_mat = leftover * (processed / total)
+                raw_remain = np.maximum(0.0, leftover - processed_mat)
+                if unified:
+                    zeroed = (raw_remain > 0.0) & (raw_remain <= cleanup_tol)
+                    if np.any(zeroed):
+                        zeroed_old_sat_count += int(np.count_nonzero(zeroed))
+                        zeroed_old_sat_max_raw_bits = max(
+                            zeroed_old_sat_max_raw_bits,
+                            float(np.max(raw_remain[zeroed])),
+                        )
+                    remain = np.where(raw_remain <= cleanup_tol, 0.0, raw_remain)
+                    processed_mat = leftover - remain
+                else:
+                    remain = raw_remain
+                service += processed_mat
+                frequency = phi * processed / tau
+                energy = self.cfg.kappa2 * phi * frequency ** 2 * processed
+                if energy > self.cfg.E_max_Sat * (1 + 1e-9):
+                    raise RuntimeError("Old-satellite energy constraint violated")
+                other_energies.append(float(energy))
+                other_frequencies.append(float(frequency))
+                energies.append(float(energy))
+                if np.sum(remain) > cleanup_tol:
+                    remaining.append(remain)
+                    remaining_ids.append(sat_id)
+
+            same_total = float(np.sum(same_sat_old))
+            current_sat_old_service = np.zeros((self.cfg.I, self.cfg.J))
+            current_sat_old_remaining = np.zeros((self.cfg.I, self.cfg.J))
+            occupied = 0.0
+            current_sat_old_energy = 0.0
+            current_sat_old_frequency = 0.0
+            if same_total > cleanup_tol:
+                processed = min(same_total, max_process)
+                processed_mat = same_sat_old * (processed / same_total)
+                raw_remain = np.maximum(0.0, same_sat_old - processed_mat)
+                if unified:
+                    zeroed = (raw_remain > 0.0) & (raw_remain <= cleanup_tol)
+                    if np.any(zeroed):
+                        zeroed_old_sat_count += int(np.count_nonzero(zeroed))
+                        zeroed_old_sat_max_raw_bits = max(
+                            zeroed_old_sat_max_raw_bits,
+                            float(np.max(raw_remain[zeroed])),
+                        )
+                    remain = np.where(raw_remain <= cleanup_tol, 0.0, raw_remain)
+                    processed_mat = same_sat_old - remain
+                else:
+                    remain = raw_remain
+                current_sat_old_service = processed_mat
+                current_sat_old_remaining = remain
+                service += processed_mat
+                current_sat_old_frequency = float(f_effective)
+                occupied = float(min(tau, phi * processed / f_effective))
+                current_sat_old_energy = float(
+                    self.cfg.kappa2 * phi * (f_effective ** 2) * processed
+                )
+                if current_sat_old_energy > self.cfg.E_max_Sat * (1 + 1e-9):
+                    raise RuntimeError("Old-satellite energy constraint violated")
+                current_sat_old_energy = min(current_sat_old_energy, float(self.cfg.E_max_Sat))
+                energies.append(current_sat_old_energy)
+                if np.sum(remain) > cleanup_tol:
+                    remaining.append(remain)
+                    remaining_ids.append(current_sat_id)
+
+            energy_remaining = max(0.0, float(self.cfg.E_max_Sat) - current_sat_old_energy)
+            if energy_remaining <= 1e-12 * float(self.cfg.E_max_Sat):
+                energy_remaining = 0.0
+            old_left_current_sat = float(np.sum(current_sat_old_remaining))
+            self.T_Sat_left_prev = occupied
+            self.current_sat_energy_limit = energy_remaining
+            self.current_sat_old_left = old_left_current_sat
+            self._sat_frame_plan = {
+                'service': service,
+                'remaining': remaining,
+                'remaining_ids': remaining_ids,
+                'energies': energies,
+                'energy_total': float(np.sum(energies)),
+                'ledger_loads': [float(np.sum(x)) for x in self.sat_ledger],
+                'sat_resource_model': sat_model,
+                'current_sat_id': current_sat_id,
+                'occupied': occupied,
+                'energy_remaining': energy_remaining,
+                'old_left_current_sat': old_left_current_sat,
+                'current_sat_old_energy': current_sat_old_energy,
+                'current_sat_old_frequency': current_sat_old_frequency,
+                'current_sat_old_service': current_sat_old_service,
+                'current_sat_old_remaining': current_sat_old_remaining,
+                'other_sat_energies': other_energies,
+                'other_sat_frequencies': other_frequencies,
+                'zeroed_old_sat_count': zeroed_old_sat_count,
+                'zeroed_old_sat_max_raw_bits': zeroed_old_sat_max_raw_bits,
+            }
+
         self.current_q_sat_reduction_mat = service
         self.current_e_sat_old = self._sat_frame_plan['energy_total']
         return self._sat_frame_plan
@@ -633,16 +814,34 @@ class SAGINEnvironment:
                 combined, combined_sum, out=np.zeros_like(combined),
                 where=combined_sum > 0)
 
-        if np.sum(l_left_bs_next) > 1e-9:
+        cleanup_tol = self._completion_cleanup_tol()
+        if np.sum(l_left_bs_next) > cleanup_tol:
             self.L_BS_left_prev_vec = l_left_bs_next.copy()
         else:
             self.L_BS_left_prev_vec = np.zeros((self.cfg.I, self.cfg.J))
 
         # 提交旧卫星服务计划，再加入本帧当前卫星的新残余。
-        self.sat_ledger = [x.copy() for x in sat_plan['remaining']]
+        sat_model = sat_plan.get('sat_resource_model', 'multi_sat_ledger')
         l_left_sat_next = details['l_left_sat']
-        if np.sum(l_left_sat_next) > 1e-9:
-            self.sat_ledger.append(l_left_sat_next.copy())
+        if sat_model == 'single_sat_shared':
+            current_sat_id = sat_plan['current_sat_id']
+            next_ledger = []
+            next_ids = []
+            for sat_id, mat in zip(sat_plan['remaining_ids'], sat_plan['remaining']):
+                if sat_id != current_sat_id:
+                    next_ledger.append(mat.copy())
+                    next_ids.append(sat_id)
+            combined_current = sat_plan['current_sat_old_remaining'] + l_left_sat_next
+            if np.sum(combined_current) > cleanup_tol:
+                next_ledger.append(combined_current.copy())
+                next_ids.append(current_sat_id)
+            self.sat_ledger = next_ledger
+            self.sat_ledger_ids = next_ids
+        else:
+            self.sat_ledger = [x.copy() for x in sat_plan['remaining']]
+            self.sat_ledger_ids = []
+            if np.sum(l_left_sat_next) > cleanup_tol:
+                self.sat_ledger.append(l_left_sat_next.copy())
 
         # 运行时守恒检查：物理队列只能由“旧队列 + 新到达 - 本帧服务”得到。
         expected_q_bs = np.maximum(
@@ -674,16 +873,33 @@ class SAGINEnvironment:
         avg_e_bs_per_node = np.mean(details['e_bs_total'])
         self.history['E_virt_bs'].append(avg_e_bs_per_node)
 
-        old_active = sum(e > 1e-12 for e in sat_plan['energies'])
-        new_active = int(details['e_sat_new'] > 1e-12)
-        active_sat_count = old_active + new_active
+        if sat_model == 'single_sat_shared':
+            current_sat_energy = (
+                float(sat_plan['current_sat_old_energy'])
+                + float(details['e_sat_new'])
+            )
+            current_sat_processed = (
+                float(np.sum(sat_plan['current_sat_old_service']))
+                + float(np.sum(details['l_proc_sat']))
+            )
+            single_sat_max_bits = self.cfg.f_max_Sat * self.cfg.tau / self.cfg.phi
+            if current_sat_processed > single_sat_max_bits * (1 + 1e-6):
+                raise RuntimeError("Single-satellite compute capacity constraint violated")
+            node_energies = list(sat_plan['other_sat_energies'])
+            if current_sat_energy > 1e-12:
+                node_energies.append(current_sat_energy)
+            active_sat_count = sum(e > 1e-12 for e in node_energies)
+        else:
+            old_active = sum(e > 1e-12 for e in sat_plan['energies'])
+            new_active = int(details['e_sat_new'] > 1e-12)
+            active_sat_count = old_active + new_active
+            node_energies = list(sat_plan['energies'])
+            if new_active:
+                node_energies.append(float(details['e_sat_new']))
         avg_e_sat_per_node = (details['e_sat'] / active_sat_count
                               if active_sat_count else 0.0)
         self.history['E_virt_sat'].append(avg_e_sat_per_node)
         self.history['E_sat_total'].append(details['e_sat'])
-        node_energies = list(sat_plan['energies'])
-        if new_active:
-            node_energies.append(float(details['e_sat_new']))
         max_sat_energy = max(node_energies, default=0.0)
         if max_sat_energy > self.cfg.E_max_Sat * (1 + 1e-6):
             raise RuntimeError("Per-satellite energy constraint violated")

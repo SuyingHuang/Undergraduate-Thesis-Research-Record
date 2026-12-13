@@ -53,3 +53,17 @@ scripts/ldactl help
 
 该入口统一转发测试、smoke、标定、数值 oracle、前台 sweep 和后台正式实验控制；
 原脚本继续保留，因此既有命令和历史 manifest 不受影响。
+
+## 节 A · P0 正式审计补录
+
+以总账节 A 为准，查询 S3 单星共享、S1/S2 统一完成容差及原生 LDA 等预算完全交叉。过境窗、精确任务时延与右删失下界、历史宽搜与等预算版本均按各自口径列示。[全局成果总账](RESULTS_MASTER_20261209.md#节-a--p0-物理与统计修复补录) · [P0 审计报告](../results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md)
+
+## 节 B · Phase 1–3D 收官与分支导航
+
+保留现有默认旗舰，停止扩展 Phase 3E。需求门控、分站名额、表示漂移与教师站序公平性的结论见总账节 B。[扩展机制探索结论](RESULTS_MASTER_20261209.md#节-b--phase-13d-扩展机制探索结论)
+
+| 分支 | 内容 |
+| --- | --- |
+| [`codex/linux-server`](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/tree/codex/linux-server) | 正式主线，包含 P0 修复、轻量审计表及最新全局成果总账 |
+| [`codex/cpp-accel-prototype`](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/tree/codex/cpp-accel-prototype) | C++ 部署加速原型及其验证报告 |
+| [`codex/phase1-3d-exploration`](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/tree/codex/phase1-3d-exploration) | Phase 1–3D 探索代码、测试与各阶段报告和独立审核 |

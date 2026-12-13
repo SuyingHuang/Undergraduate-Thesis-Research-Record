@@ -4,6 +4,17 @@ import numpy as np
 
 
 class SystemConfig:
+    # Opt-in physical/accounting defaults kept at class scope so legacy
+    # vars(cfg) snapshots remain byte-identical to archived Step 2 / M2
+    # manifests unless explicitly overridden on a case config.
+    # - sat_resource_model: 'multi_sat_ledger' (historical per-frame ledger)
+    #   or 'single_sat_shared' (same satellite ID shares f_max_Sat & E_max_Sat)
+    sat_resource_model = 'multi_sat_ledger'
+    # - completion_accounting_mode: 'legacy' (historical solver 1e-6 / env 1e-9 /
+    #   observer exact ==) or 'unified' (shared completion_tolerance_bits)
+    completion_tolerance_bits = 1e-6
+    completion_accounting_mode = 'legacy'
+
     def __init__(self):
         # --- 1. 拓扑与环境参数 ---
         self.I = 3  # BS数量 (论文 Table II 为 3)

@@ -111,3 +111,13 @@ analysis/coupled_oracle_checks.json
 !/results/solver_objective_diagnostics_20261202/static/summary.csv
 !/results/solver_objective_diagnostics_20261202/static/anytime_summary.csv
 !/results/solver_objective_diagnostics_20261202/static/timing_summary.csv
+
+# P0 audit publication. Keep generated data and trajectories ignored.
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/
+/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/*
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/report.md
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_1_rf_physical.csv
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_2_event_totals.csv
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_2_completion_sensitivity.csv
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_3_factorial_2x2_summary.csv
+!/results/v2_physical_scaling_20261205/p0_audit_fixes_5seed/p0_3_paired_effects.csv

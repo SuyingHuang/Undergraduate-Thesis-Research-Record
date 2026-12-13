@@ -90,12 +90,19 @@ def _check_bs(cfg, frequencies):
     _reject_raw(frequencies.reshape(-1, cfg.I, cfg.J).sum(axis=-1), cfg.f_max_BS, 'BS frequency sum')
 
 
-def _check_sat(cfg, frequencies, workload, available):
+def _check_sat(cfg, frequencies, workload, available, energy_limit=None):
     _reject_raw(frequencies, cfg.f_max_Sat, 'LEO allocation')
     _reject_raw(frequencies.sum(axis=-1), cfg.f_max_Sat, 'LEO frequency sum')
-    served = np.minimum(workload, frequencies * available / cfg.phi)
+    raw_served = np.minimum(workload, frequencies * available / cfg.phi)
+    if getattr(cfg, 'completion_accounting_mode', 'legacy') == 'unified':
+        tol = float(getattr(cfg, 'completion_tolerance_bits', 1e-6))
+        raw_left = np.maximum(0.0, workload - raw_served)
+        served = np.where(raw_left <= tol, workload, raw_served)
+    else:
+        served = raw_served
     energy = np.sum(cfg.kappa2 * cfg.phi * frequencies ** 2 * served, axis=-1)
-    _reject_raw(energy, cfg.E_max_Sat, 'LEO energy')
+    limit = cfg.E_max_Sat if energy_limit is None else float(energy_limit)
+    _reject_raw(energy, limit, 'LEO energy')
 
 
 class _StrictAnchor:
@@ -116,11 +123,12 @@ class _StrictAnchor:
             _check_bs(cfg, frequencies)
             return frequencies
 
-        def checked_sat(workload, queue, available):
+        def checked_sat(workload, queue, available, **kwargs):
             started = perf_counter()
-            frequencies = solve_sat(workload, queue, available)
+            frequencies = solve_sat(workload, queue, available, **kwargs)
             self.leo_opt_ms += (perf_counter() - started) * 1000.
-            _check_sat(cfg, frequencies, workload, available)
+            _check_sat(cfg, frequencies, workload, available,
+                       energy_limit=kwargs.get('energy_limit'))
             return frequencies
 
         setattr(self.bs_opt, bs_name, checked_bs)
@@ -386,81 +394,165 @@ def _routes(env, workload, rates, action, where):
     for name, mask in (('f_bs', ground), ('f_sat', leo)):
         frequency = _matrix(action[name], workload.shape, name, where)
         _require(not frequency[~mask].any(), f'{name} assigned to an unselected route', where)
-    sat_available = np.maximum(0., cfg.tau - sat_upload - prop)
+    sat_occupied = (
+        float(getattr(env, 'T_Sat_left_prev', 0.0))
+        if getattr(cfg, 'sat_resource_model', 'multi_sat_ledger') == 'single_sat_shared'
+        else 0.0
+    )
+    sat_available = np.maximum(0., cfg.tau - np.maximum(sat_upload + prop, sat_occupied))
     return ground, leo, bs_time, sat_available, transmission, selected & sat_ok
 
 
 class _TaskDelayObserver:
-    """Track only confirmed completions and conservative aggregate drain events."""
+    """Track confirmed completions, exact cross-frame clear times, and zeroing events."""
 
     def __init__(self):
         self.bs_pending = defaultdict(list)
         self.leo_cohort_frames = []
+        self.sat_shared_pending = defaultdict(list)
 
     def observe(self, env, frame, workload, action, routes, plan, where):
         cfg = env.cfg
+        unified = getattr(cfg, 'completion_accounting_mode', 'legacy') == 'unified'
+        sat_model = getattr(cfg, 'sat_resource_model', 'multi_sat_ledger')
+        tol = float(getattr(cfg, 'completion_tolerance_bits', 1e-6))
+        cleanup_tol = tol if unified else 1e-9
+
         ground, leo, bs_time, _, transmission, _ = routes
         details = action['details']
         local = action['l'] == 1
         local_served = np.minimum(workload, cfg.f_max_UE * cfg.tau / cfg.phi)
         processed = np.where(local, local_served, details['l_proc_bs'] + details['l_proc_sat'])
+        raw_processed = np.where(
+            local,
+            local_served,
+            details.get('raw_l_proc_bs', details['l_proc_bs'])
+            + details.get('raw_l_proc_sat', details['l_proc_sat']),
+        )
+        raw_residual = np.maximum(0.0, workload - raw_processed)
         frequency = np.where(local, cfg.f_max_UE, action['f_bs'] + action['f_sat'])
         _require(np.all((processed >= 0) & (processed <= workload))
                  and not np.any((processed > 0) & (frequency == 0)), 'invalid current-task service', where)
-        computation = np.divide(cfg.phi * processed, frequency, out=np.zeros_like(workload), where=frequency > 0)
+        # Use unrounded processed bits for computation time so snapped <=1e-6 bit
+        # residuals do not push same-frame completion past tau by roundoff.
+        comp_bits = raw_processed if unified else processed
+        computation = np.divide(cfg.phi * comp_bits, frequency, out=np.zeros_like(workload), where=frequency > 0)
         _matrix(computation, workload.shape, 'computation', where)
         penalty = _matrix(details['paoi'], workload.shape, 'delay penalty', where)
 
-        start = np.where(ground, np.maximum(bs_time, env.T_BS_left_prev[:, None]), transmission)
-        immediate = processed == workload
+        sat_occupied = float(plan.get('occupied', 0.0)) if sat_model == 'single_sat_shared' else 0.0
+        start = np.where(
+            ground,
+            np.maximum(bs_time, env.T_BS_left_prev[:, None]),
+            np.where(leo, np.maximum(transmission, sat_occupied), transmission),
+        )
+        immediate = (processed == workload) if not unified else (raw_residual <= tol)
         completion = np.where(workload > 0, start + computation, 0.)
         _require(np.all(completion[immediate] <= cfg.tau + 8 * math.ulp(cfg.tau)),
                  'same-frame task completion exceeds frame boundary', where)
         lower = np.where(immediate, completion, cfg.tau)
         upper = [[float(lower[i, j]) if immediate[i, j] else None for j in range(cfg.J)]
                  for i in range(cfg.I)]
+        exact = [[float(lower[i, j]) if immediate[i, j] else None for j in range(cfg.J)]
+                 for i in range(cfg.I)]
         resolutions = []
 
-        def clear(source, i, j, basis):
-            resolutions.append({'task_source_frame': source, 'station': i, 'user': j,
-                                'upper_s': float((frame + 1 - source) * cfg.tau), 'basis': basis})
+        def clear(source, i, j, basis, exact_s=None):
+            event = {
+                'task_source_frame': source, 'station': i, 'user': j,
+                'upper_s': float((frame + 1 - source) * cfg.tau), 'basis': basis,
+            }
+            if exact_s is not None:
+                event['exact_s'] = float(exact_s)
+            resolutions.append(event)
 
         old_bs = env.L_BS_left_prev_vec
         old_bs_remaining = details['l_left_old_bs']
+        old_bs_occupied = np.asarray(
+            details.get('old_bs_occupied', env.T_BS_left_prev), dtype=float)
         for i, j in list(self.bs_pending):
             if old_bs[i, j] > 0 and old_bs_remaining[i, j] == 0:
                 for source in self.bs_pending.pop((i, j)):
-                    clear(source, i, j, 'bs_user_old_aggregate_drained')
+                    exact_s = (
+                        float((frame - source) * cfg.tau + old_bs_occupied[i])
+                        if (unified or sat_model == 'single_sat_shared') else None
+                    )
+                    clear(source, i, j, 'bs_user_old_aggregate_drained', exact_s=exact_s)
             elif old_bs[i, j] == 0:
                 # The core may drop a tiny positive ledger. It proves no completion.
                 del self.bs_pending[i, j]
         for i, j in zip(*np.nonzero(ground & ~immediate), strict=True):
             self.bs_pending[int(i), int(j)].append(frame)
 
-        _require(len(self.leo_cohort_frames) == len(env.sat_ledger), 'LEO cohort count changed', where)
-        effective = min(cfg.f_max_Sat, (cfg.E_max_Sat / (cfg.kappa2 * cfg.tau)) ** (1 / 3))
-        service_limit = effective * cfg.tau / cfg.phi
-        remaining_frames = []
-        for source, old in zip(self.leo_cohort_frames, env.sat_ledger, strict=True):
-            total = float(np.sum(old))
-            if total <= 1e-9:
-                continue
-            left = old - old * (min(total, service_limit) / total)
-            if np.sum(left) > 1e-9:
-                index = len(remaining_frames)
-                _require(index < len(plan['remaining']) and np.array_equal(left, plan['remaining'][index]),
-                         'old LEO cohort differs from its committed plan', where)
-                remaining_frames.append(source)
-            for i, j in zip(*np.nonzero((old > 0) & (left == 0)), strict=True):
-                clear(source, int(i), int(j), 'leo_generation_cohort_drained')
-        _require(len(remaining_frames) == len(plan['remaining']), 'old LEO cohort plan differs', where)
-        if float(np.sum(details['l_left_sat'])) > 1e-9:
-            remaining_frames.append(frame)
-        self.leo_cohort_frames = remaining_frames
+        if sat_model == 'single_sat_shared':
+            same_sat_old = (
+                plan['current_sat_old_service'] + plan['current_sat_old_remaining']
+            )
+            same_sat_rem = plan['current_sat_old_remaining']
+            for i, j in list(self.sat_shared_pending):
+                if same_sat_old[i, j] > 0 and same_sat_rem[i, j] == 0:
+                    for source in self.sat_shared_pending.pop((i, j)):
+                        exact_s = float((frame - source) * cfg.tau + sat_occupied)
+                        clear(source, i, j, 'leo_single_sat_drained', exact_s=exact_s)
+                elif same_sat_old[i, j] == 0:
+                    del self.sat_shared_pending[i, j]
+            for i, j in zip(*np.nonzero(leo & ~immediate), strict=True):
+                self.sat_shared_pending[int(i), int(j)].append(frame)
+        else:
+            _require(len(self.leo_cohort_frames) == len(env.sat_ledger), 'LEO cohort count changed', where)
+            effective = min(cfg.f_max_Sat, (cfg.E_max_Sat / (cfg.kappa2 * cfg.tau)) ** (1 / 3))
+            service_limit = effective * cfg.tau / cfg.phi
+            remaining_frames = []
+            for source, old in zip(self.leo_cohort_frames, env.sat_ledger, strict=True):
+                total = float(np.sum(old))
+                if total <= cleanup_tol:
+                    continue
+                processed_old = min(total, service_limit)
+                raw_left = np.maximum(0.0, old - old * (processed_old / total))
+                left = np.where(raw_left <= cleanup_tol, 0.0, raw_left) if unified else raw_left
+                if np.sum(left) > cleanup_tol:
+                    index = len(remaining_frames)
+                    _require(index < len(plan['remaining']) and np.array_equal(left, plan['remaining'][index]),
+                             'old LEO cohort differs from its committed plan', where)
+                    remaining_frames.append(source)
+                for i, j in zip(*np.nonzero((old > 0) & (left == 0)), strict=True):
+                    exact_s = (
+                        float((frame + 1 - source) * cfg.tau)
+                        if unified else None
+                    )
+                    clear(source, int(i), int(j), 'leo_generation_cohort_drained', exact_s=exact_s)
+            _require(len(remaining_frames) == len(plan['remaining']), 'old LEO cohort plan differs', where)
+            if float(np.sum(details['l_left_sat'])) > cleanup_tol:
+                remaining_frames.append(frame)
+            self.leo_cohort_frames = remaining_frames
 
-        return {'task_delay_penalty_s': penalty.tolist(), 'task_transmission_s': transmission.tolist(),
-                'task_computation_s': computation.tolist(), 'task_delay_lower_s': lower.tolist(),
-                'task_delay_upper_s': upper, 'task_delay_resolutions': resolutions}
+        out = {
+            'task_delay_penalty_s': penalty.tolist(),
+            'task_transmission_s': transmission.tolist(),
+            'task_computation_s': computation.tolist(),
+            'task_delay_lower_s': lower.tolist(),
+            'task_delay_upper_s': upper,
+            'task_delay_resolutions': resolutions,
+        }
+        if unified or sat_model == 'single_sat_shared':
+            zeroed_new = (
+                np.asarray(details.get('zeroed_bs_new', False), dtype=bool)
+                | np.asarray(details.get('zeroed_sat_new', False), dtype=bool)
+            )
+            zeroed_old_bs = np.asarray(details.get('zeroed_old_bs', False), dtype=bool)
+            out['task_delay_exact_s'] = exact
+            out['task_raw_residual_bits'] = raw_residual.tolist()
+            out['task_immediate_complete'] = immediate.tolist()
+            out['task_zeroed_events'] = {
+                'new_task_count': int(np.count_nonzero(zeroed_new)),
+                'old_bs_count': int(np.count_nonzero(zeroed_old_bs)),
+                'old_sat_count': int(plan.get('zeroed_old_sat_count', 0)),
+                'new_max_raw_residual_bits': float(
+                    raw_residual[zeroed_new].max(initial=0.0)),
+                'old_sat_max_raw_residual_bits': float(
+                    plan.get('zeroed_old_sat_max_raw_bits', 0.0)),
+            }
+        return out
 
 
 def resolve_task_delay_bounds(rows):
@@ -483,6 +575,79 @@ def resolve_task_delay_bounds(rows):
                      'invalid or repeated task drain', (frame, key))
             upper[key] = value
     return lower, upper
+
+
+def resolve_task_delay_metrics(rows, *, tau=5.0, start_frame=0):
+    """Resolve exact cross-frame completion times and independent task-level business metrics."""
+    if not rows:
+        raise ValueError('rows must be non-empty')
+    lower, upper = resolve_task_delay_bounds(rows)
+    has_exact = 'task_delay_exact_s' in rows[0]
+    if has_exact:
+        exact = np.asarray([row['task_delay_exact_s'] for row in rows], dtype=float)
+        for frame, row in enumerate(rows):
+            for event in row['task_delay_resolutions']:
+                source, station, user = (event[key] for key in ('task_source_frame', 'station', 'user'))
+                if 'exact_s' in event:
+                    exact[source, station, user] = float(event['exact_s'])
+    else:
+        exact = upper.copy()
+
+    horizon = len(rows)
+    sl = slice(start_frame, horizon)
+    exact_sub = exact[sl]
+    lower_sub = lower[sl]
+    total_tasks = int(exact_sub.size)
+    completed_mask = np.isfinite(exact_sub)
+    same_frame_mask = completed_mask & (exact_sub <= tau + 1e-9)
+
+    # For censored (unfinished by horizon end) tasks, lower bound is time elapsed until horizon end.
+    frame_indices = np.arange(start_frame, horizon, dtype=float)[:, None, None]
+    censored_lower = (horizon - frame_indices) * tau
+    censored_delay = np.where(completed_mask, exact_sub, np.maximum(lower_sub, censored_lower))
+
+    completed_vals = exact_sub[completed_mask]
+    censored_vals = censored_delay.ravel()
+
+    def _q(arr, q):
+        return float(np.quantile(arr, q)) if arr.size else float('nan')
+
+    zeroed_new = sum(int(row.get('task_zeroed_events', {}).get('new_task_count', 0)) for row in rows[sl])
+    zeroed_old_bs = sum(int(row.get('task_zeroed_events', {}).get('old_bs_count', 0)) for row in rows[sl])
+    zeroed_old_sat = sum(int(row.get('task_zeroed_events', {}).get('old_sat_count', 0)) for row in rows[sl])
+    zeroed_max = max(
+        (max(
+            float(row.get('task_zeroed_events', {}).get('new_max_raw_residual_bits', 0.0)),
+            float(row.get('task_zeroed_events', {}).get('old_sat_max_raw_residual_bits', 0.0)),
+        ) for row in rows[sl]),
+        default=0.0,
+    )
+
+    return {
+        'total_tasks': total_tasks,
+        'completed_tasks': int(np.count_nonzero(completed_mask)),
+        'same_frame_completed_tasks': int(np.count_nonzero(same_frame_mask)),
+        'same_frame_completion_rate': float(np.count_nonzero(same_frame_mask) / total_tasks),
+        'overall_completion_rate': float(np.count_nonzero(completed_mask) / total_tasks),
+        'timeout_rate_1frame': float(np.count_nonzero(censored_vals > tau + 1e-9) / total_tasks),
+        'timeout_rate_2frame': float(np.count_nonzero(censored_vals > 2.0 * tau + 1e-9) / total_tasks),
+        'timeout_rate_3frame': float(np.count_nonzero(censored_vals > 3.0 * tau + 1e-9) / total_tasks),
+        'delay_completed_mean_s': float(np.mean(completed_vals)) if completed_vals.size else float('nan'),
+        'delay_completed_p50_s': _q(completed_vals, 0.50),
+        'delay_completed_p90_s': _q(completed_vals, 0.90),
+        'delay_completed_p95_s': _q(completed_vals, 0.95),
+        'delay_completed_p99_s': _q(completed_vals, 0.99),
+        'delay_completed_max_s': float(np.max(completed_vals)) if completed_vals.size else float('nan'),
+        'delay_censored_mean_s': float(np.mean(censored_vals)),
+        'delay_censored_p50_s': _q(censored_vals, 0.50),
+        'delay_censored_p90_s': _q(censored_vals, 0.90),
+        'delay_censored_p95_s': _q(censored_vals, 0.95),
+        'delay_censored_p99_s': _q(censored_vals, 0.99),
+        'zeroed_new_task_count': zeroed_new,
+        'zeroed_old_bs_count': zeroed_old_bs,
+        'zeroed_old_sat_count': zeroed_old_sat,
+        'zeroed_max_raw_residual_bits': zeroed_max,
+    }
 
 
 def _commit(env, frame, workload, action, routes, before, observer, where):

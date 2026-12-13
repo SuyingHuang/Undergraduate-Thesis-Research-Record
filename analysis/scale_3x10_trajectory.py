@@ -215,30 +215,66 @@ def physical_metrics(cfg, action, sat_plan, previous_sat_ledger):
     f_sat = np.asarray(action['f_sat'], dtype=float)
     f_bs = np.asarray(action['f_bs'], dtype=float)
     details = action['details']
-    old_sat_frequency = []
-    effective = min(cfg.f_max_Sat, (cfg.E_max_Sat / (cfg.kappa2 * cfg.tau)) ** (1 / 3))
-    for remaining in previous_sat_ledger:
-        total = float(np.sum(remaining))
-        if total > 1e-9:
-            served = min(total, effective * cfg.tau / cfg.phi)
-            old_sat_frequency.append(cfg.phi * served / cfg.tau)
+    sat_model = sat_plan.get(
+        'sat_resource_model', getattr(cfg, 'sat_resource_model', 'multi_sat_ledger'))
 
     # Legacy old BS processing uses the separate, full-rate old-work period.
     # The new-task solver's sum is checked independently for the remaining time.
     bs_old = np.where(np.any(details['l_proc_old_bs'] > 0, axis=1), cfg.f_max_BS, 0.0)
-    sat_energy = np.array([*sat_plan['energies'], details['e_sat_new']], dtype=float)
-    sat_frequency = np.array([*old_sat_frequency, np.sum(f_sat)], dtype=float)
     bs_frequency = np.sum(f_bs, axis=1)
     bs_energy = np.asarray(details['e_bs_total'], dtype=float)
-    quantities = {
-        'sat_energy': (sat_energy, cfg.E_max_Sat),
-        'sat_frequency': (sat_frequency, cfg.f_max_Sat),
-        'bs_frequency': (np.maximum(bs_frequency, bs_old), cfg.f_max_BS),
-    }
+
+    if sat_model == 'single_sat_shared':
+        current_sat_energy = (
+            float(sat_plan.get('current_sat_old_energy', 0.0))
+            + float(details['e_sat_new'])
+        )
+        current_sat_frequency = max(
+            float(sat_plan.get('current_sat_old_frequency', 0.0)),
+            float(np.sum(f_sat)),
+        )
+        current_sat_processed = (
+            float(np.sum(sat_plan.get('current_sat_old_service', 0.0)))
+            + float(np.sum(details['l_proc_sat']))
+        )
+        sat_energy = np.array(
+            [*sat_plan.get('other_sat_energies', ()), current_sat_energy],
+            dtype=float,
+        )
+        sat_frequency = np.array(
+            [*sat_plan.get('other_sat_frequencies', ()), current_sat_frequency],
+            dtype=float,
+        )
+        single_sat_capacity_bits = cfg.f_max_Sat * cfg.tau / cfg.phi
+        quantities = {
+            'sat_energy': (sat_energy, cfg.E_max_Sat),
+            'sat_frequency': (sat_frequency, cfg.f_max_Sat),
+            'sat_processed_bits': (
+                np.array([current_sat_processed], dtype=float),
+                single_sat_capacity_bits,
+            ),
+            'bs_frequency': (np.maximum(bs_frequency, bs_old), cfg.f_max_BS),
+        }
+    else:
+        old_sat_frequency = []
+        effective = min(cfg.f_max_Sat, (cfg.E_max_Sat / (cfg.kappa2 * cfg.tau)) ** (1 / 3))
+        for remaining in previous_sat_ledger:
+            total = float(np.sum(remaining))
+            if total > 1e-9:
+                served = min(total, effective * cfg.tau / cfg.phi)
+                old_sat_frequency.append(cfg.phi * served / cfg.tau)
+        sat_energy = np.array([*sat_plan['energies'], details['e_sat_new']], dtype=float)
+        sat_frequency = np.array([*old_sat_frequency, np.sum(f_sat)], dtype=float)
+        quantities = {
+            'sat_energy': (sat_energy, cfg.E_max_Sat),
+            'sat_frequency': (sat_frequency, cfg.f_max_Sat),
+            'bs_frequency': (np.maximum(bs_frequency, bs_old), cfg.f_max_BS),
+        }
+
     if any(not np.all(np.isfinite(values)) or np.any(values < 0) for values in
            (f_sat, f_bs, sat_energy, sat_frequency, bs_frequency, bs_energy)):
         raise RuntimeError('nonfinite or negative allocation, old service, or energy')
-    return {
+    result = {
         'bs_node_energy_j': bs_energy.tolist(),
         'bs_node_frequency_hz': bs_frequency.tolist(),
         'bs_old_node_frequency_hz': bs_old.tolist(),
@@ -253,6 +289,12 @@ def physical_metrics(cfg, action, sat_plan, previous_sat_ledger):
             for name, (values, limit) in quantities.items()
         },
     }
+    if sat_model == 'single_sat_shared':
+        result['sat_single_processed_mbit'] = float(current_sat_processed / 1e6)
+        result['sat_single_old_energy_j'] = float(sat_plan.get('current_sat_old_energy', 0.0))
+        result['sat_single_new_energy_j'] = float(details['e_sat_new'])
+        result['sat_single_occupied_s'] = float(sat_plan.get('occupied', 0.0))
+    return result
 
 
 def _finite_terms(*terms):
