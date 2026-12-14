@@ -200,3 +200,44 @@ onlineSD 减 LDA_G1 的罚值差为 +0.020 [−0.057, +0.097] s/任务，区间�
 2. **分站名额的结构价值（Phase 3B）。** 固定 KQ 人数来源，Station_QSum 相对 Global_QSum 的动态全程罚值差为 −0.072 s/任务，5/5 模型组和 10/10 环境同向，P1 的 Holm p=0.004677。该配对的积压差为 −2.99 Mbit；对 K0 和 KQ 等权后的分站主效应为 −3.22 Mbit。[Phase 3B 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3b_station_quota_5seed/report.md)
 3. **表示漂移与教师偏置（Phase 3C）。** 在线更新主干使冻结的离线名额头输入发生漂移。在共同教师状态上，Live + Fixed 的期末 KQ MAE 为 3.203，固定特征保持初始约 0.766。旧 C 教师在 3C 的 BS2 平均上星人数为 0.0063，仅 0.56% 的帧有非零名额，按总人数计算约为 0.14% 份额；0.07% 为 3B 报告的份额。五项主检验经 Holm 校正均未显著，因此收官版本不纳入名额同步蒸馏。[Phase 3C 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3c_online_quota_5seed/report.md)
 4. **教师站序与条件穷举（Phase 3D）。** A0 稳定期，C0 对三站的搜索机会覆盖率为 100%/50%/0%，C3/C4 均为 50%/50%/50%。在动态稳定期，C3 相对 C0 的最差站罚值从 4.825 降至 4.552 s/任务，全网平均罚值升高 0.149 s/任务（10/10 环境，Holm p=1.70×10⁻⁶）。C3/C4 的平均罚值为 4.234/4.227 s/任务，积压约 57.2 Mbit，已完成任务 P99 为 9.12–9.40 s。Station_K0 为 4.193 s/任务、50.37 Mbit、P99 7.85 s，Station_K4 为 4.188 s/任务、50.19 Mbit。两种神经方法的端到端计时均值约 172 ms，C3/C4 为 346/336 ms。Station_K4 相对 C3 的动态稳定期罚值配对区间跨零，相对 Pressure_K4（4.211 s/任务）也未通过 Holm 校正。固定名额条件穷举共核验 259,925 个组合。独立的 512,000 对等量抽样显示，相同试探次数下跨站交换潜在改善 0.05140，是站内 0.01838 的 **2.80 倍**，单位为即时 True DPP 目标值。[Phase 3D 报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/phase1-3d-exploration/results/v2_physical_scaling_20261205/phase3d_teacher_ranking_5seed/report.md)
+
+## 节 C · 跨站单变量消融补录（`codex/ablation-cross-site-attn`，`21697a9`）
+
+**独立人数头显著降低闭环时延惩罚，跨站自注意力相对池化未证实改善。** [实验报告](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/ablation-cross-site-attn/results/v2_physical_scaling_20261205/ablation_cross_site_attn_5seed/report.md) · [Holm 检验与逐种子差值](https://github.com/SuyingHuang/Undergraduate-Thesis-Research-Record/blob/codex/ablation-cross-site-attn/results/v2_physical_scaling_20261205/ablation_cross_site_attn_5seed/primary_holm_comparisons.csv)
+
+五臂统一采用 P0 完成判据（`unified`，容差 `1e-6 bit`）、`V=0.3`、16 候选融合搜索，每场景 5 种子 × 512 帧。四个神经臂使用 `onlineSD`，`PressureRule_K4` 固定人数锚点为 4、零更新。全程 0 物理硬违约、0 兜底，58 项新增单测全部通过。`CrossPool_K` 和 `HierAttn` 参数量分别为 70,594 和 70,722。
+
+**S1+S2 等权主检验。** 每个种子先对两场景的 `full512` 加权时延惩罚等权平均，再取左减右，负值有利于左侧。5 种子配对双侧 Student-t 检验，四项一起做 Holm 校正（α=0.05）。胜/平/负按左侧方法统计。
+
+| 检验 | 对比与机制 | 差值（s/任务） | 95% CI | 胜/平/负 | Holm p | 结论 |
+|---|---|---:|---|---:|---:|---|
+| P1 | `LocalEquiv_K − LocalEquiv`，新增独立人数头 | **−0.3366** | [−0.419, −0.254] | 5/0/0 | 0.00138 | 显著改善 |
+| P2 | `CrossPool_K − LocalEquiv_K`，跨站池化替换第 2 层站内注意力 | **+0.0774** | [+0.034, +0.120] | 0/0/5 | 0.01509 | 显著退化 |
+| P3 | `HierAttn − CrossPool_K`，跨站自注意力相对跨站池化 | **+0.0360** | [−0.022, +0.094] | 1/0/4 | 0.160 | 未证实改善 |
+| P4 | `HierAttn − PressureRule_K4`，注意力相对物理压力规则 | **+0.1345** | [+0.093, +0.176] | 0/0/5 | 0.00262 | 压力规则显著占优 |
+
+相对 `HierAttn`，压力规则仅在 S1、S2 占优。在对称 legacy 中，压力规则以 4.316 s/任务显著落后于 `HierAttn` 的 3.020 s/任务（左减右 95% CI [−1.473, −1.121]，该场景单列比较未纳入主检验）。
+
+**三场景 `full512` 五种子均值。** 本表积压取全部 512 个帧末总积压的均值，分支 `report.md` 第 2 节积压列仅取第 511 帧终值（帧号从 0 起）。时延及差值按报告显示值取整，精确值见分支 CSV。
+
+| 场景 | 方法 | 加权时延惩罚（s/任务） | 512 帧均积压（Mbit） | BS 能耗（J/站/帧） |
+|---|---|---:|---:|---:|
+| legacy | `LocalEquiv_K` | 2.803 | 6.87 | 69.11 |
+| legacy | `CrossPool_K` | 2.963 | 11.73 | 81.00 |
+| legacy | `LocalEquiv` | 3.007 | 15.17 | 78.03 |
+| legacy | `HierAttn` | 3.020 | 13.38 | 85.32 |
+| legacy | `PressureRule_K4` | 4.316 | 63.80 | 171.19 |
+| S1 | `PressureRule_K4` | 4.209 | 70.55 | 129.90 |
+| S1 | `LocalEquiv_K` | 4.256 | 65.67 | 130.15 |
+| S1 | `CrossPool_K` | 4.323 | 68.33 | 128.71 |
+| S1 | `HierAttn` | 4.382 | 70.92 | 128.31 |
+| S1 | `LocalEquiv` | 4.627 | 84.36 | 134.18 |
+| S2 | `LocalEquiv_K` | 4.338 | 66.64 | 134.25 |
+| S2 | `PressureRule_K4` | 4.343 | 75.14 | 134.74 |
+| S2 | `CrossPool_K` | 4.426 | 70.23 | 133.60 |
+| S2 | `HierAttn` | 4.439 | 69.89 | 133.65 |
+| S2 | `LocalEquiv` | 4.641 | 83.82 | 136.35 |
+
+**固定人数同状态反事实。** 640 个决策前状态按 S1/S2 × 双母轨迹（`HierAttn`、`LocalEquiv_K`）× online/frozen × Phase A/final 分为 16 组。**16/16 组**中，`LocalEquiv_K` 的单步精确 True DPP 分数均值均低于 `CrossPool_K`、`HierAttn`、`PressureRule` 和 `SatDelay`。这是组均值比较，不代表逐帧全胜。
+
+**归因边界。** P2 同时替换了第 2 层站内注意力，不能把差异全部归因于新增跨站统计量。`LocalEquiv_K` 的 `count_loss` 梯度在训练期回传共享编码器。前向时扰动 BS1、BS2 输入，BS0 逐用户 logits 的最大绝对变化严格为 `0.0`，未发生跨站泄漏。
