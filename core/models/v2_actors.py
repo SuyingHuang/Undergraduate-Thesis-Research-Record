@@ -10,6 +10,7 @@ from core.models.equivariant_actor import EquivariantOffloadingActor, unpack_off
 
 __all__ = (
     'ResMLPOffloadingActor', 'LocalEquivariantActor', 'HierarchicalEquivariantActor',
+    'LocalEquivKActor', 'CrossPoolKActor', 'LocalEquiv_K', 'CrossPool_K',
     'make_actor', 'actor_outputs',
 )
 
@@ -190,11 +191,68 @@ class HierarchicalEquivariantActor(nn.Module):
         return logits, k_hat
 
 
+class _CrossPoolBlock(nn.Module):
+    """Fuse mean and max cross-site statistics back into every site token."""
+
+    def __init__(self):
+        super().__init__()
+        self.fusion = nn.Sequential(
+            nn.Linear(3 * _HIDDEN_DIM, _HIDDEN_DIM), nn.GELU(),
+            nn.Linear(_HIDDEN_DIM, _HIDDEN_DIM),
+        )
+        self.fusion_norm = nn.LayerNorm(_HIDDEN_DIM)
+        self.feedforward = nn.Sequential(
+            nn.Linear(_HIDDEN_DIM, 2 * _HIDDEN_DIM), nn.GELU(),
+            nn.Linear(2 * _HIDDEN_DIM, _HIDDEN_DIM),
+        )
+        self.output_norm = nn.LayerNorm(_HIDDEN_DIM)
+
+    def forward(self, sites):
+        mean = sites.mean(dim=1, keepdim=True)
+        maximum = sites.amax(dim=1, keepdim=True)
+        # [site token, cross-site mean, cross-site max] -> 3 * hidden_dim.
+        pooled = torch.cat((sites, mean.expand_as(sites), maximum.expand_as(sites)), dim=-1)
+        sites = self.fusion_norm(sites + self.fusion(pooled))
+        return self.output_norm(sites + self.feedforward(sites))
+
+
+class LocalEquivKActor(LocalEquivariantActor):
+    """LocalEquivariantActor with a separate LEO-count head."""
+
+    def __init__(self):
+        super().__init__()
+        self.count_head = nn.Linear(_HIDDEN_DIM, 1)
+
+    def forward(self, state):
+        users = self.site_encoder(state)
+        users = self.intra_site(users.flatten(0, 1)).reshape_as(users)
+        logits = self.logit_head(users).squeeze(-1)
+        pooled = users.mean(dim=2).mean(dim=1)
+        count = (self.count_head(pooled).sigmoid()
+                 * (_NUM_SITES * _USERS_PER_SITE)).squeeze(-1)
+        return logits, count
+
+
+class CrossPoolKActor(HierarchicalEquivariantActor):
+    """HierAttn with mean/max cross-site pooling instead of attention."""
+
+    def __init__(self):
+        super().__init__()
+        self.cross_site = _CrossPoolBlock()
+
+
+# The architecture identifiers double as convenient aliases.
+LocalEquiv_K = LocalEquivKActor
+CrossPool_K = CrossPoolKActor
+
+
 def make_actor(architecture):
     """Construct the fixed Milestone 2 architecture selected by its identifier."""
     architectures = {
         'ResMLP': ResMLPOffloadingActor,
         'LocalEquiv': LocalEquivariantActor,
+        'LocalEquiv_K': LocalEquivKActor,
+        'CrossPool_K': CrossPoolKActor,
         'HierAttn': HierarchicalEquivariantActor,
         'DeepSets': EquivariantOffloadingActor,
     }
